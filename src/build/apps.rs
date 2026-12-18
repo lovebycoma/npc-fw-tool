@@ -56,16 +56,13 @@ pub fn shizuku(ctx: &Ctx, dl: &Path) -> Result<App> {
 
 pub const LED_ID: &str = "npc-led";
 const LED_PACKAGE: &str = "kr.npcfw.led";
-/// Name the LED app's APK must have in downloads/ (this repository's `app/`, built with Gradle).
+/// Name the LED app's APK must have in downloads/ (this repository's `app/`, built with Flutter).
 pub const LED_APK: &str = "npc-led.apk";
 
-/// Where the LED control app's APK may be found: downloads/, or a Gradle build in this source tree.
+/// Where the LED control app's APK may be found: downloads/, or a Flutter release build in this source tree.
+/// Never the debug APK: it is debuggable, and with pre-granted root `run-as` would hand out a root shell.
 pub fn led_apk_path(dl: &Path) -> Option<PathBuf> {
-    let candidates = [
-        dl.join(LED_APK),
-        crate::paths::get().root.join("app/build/outputs/apk/release/app-release.apk"),
-        crate::paths::get().root.join("app/build/outputs/apk/debug/app-debug.apk"),
-    ];
+    let candidates = [dl.join(LED_APK), crate::paths::get().root.join("app/build/app/outputs/flutter-apk/app-release.apk")];
     candidates.into_iter().find(|p| p.is_file())
 }
 

@@ -35,11 +35,11 @@
 
 ## LED 컨트롤 도구 (app/)
 
-- [ ] Kotlin 앱 + Magisk 모듈 `npc-led` 작성.
+- [ ] 실제 기기에서 앱 실행 확인 (로컬 `flutter build apk` 는 2026-12-18 통과, CI 빌드는 아직).
 - [ ] 9개 LED 채널(`red|green|blue` + `_ic`, `_msr`) 쓰기 확인, 채널별 `max_brightness` 값 기록.
 - [ ] Tasker 연동: 브로드캐스트 인텐트 처리.
 - [ ] 웹훅(옵션): 앱 내 로컬 HTTP 서버.
-- [ ] 부팅 시 자동 시작(Magisk 모듈) 확인.
+- [ ] 부팅 시 BootReceiver 로 웹훅·마지막 색 복원 확인.
 
 ## 문서·배포
 

@@ -291,6 +291,6 @@ unlock-done = 부트로더 잠금을 해제했습니다
 flash-need-unlock = 부트로더가 잠겨 있습니다. '잠금 해제' 단계를 먼저 실행하세요
 # --- LED 컨트롤 앱 ---
 los-extra-led = LED 컨트롤 앱
-app-led-missing = LED 컨트롤 앱 APK 를 찾지 못했습니다. app/ 을 Gradle 로 빌드하거나 downloads/{0} 에 두세요
+app-led-missing = LED 컨트롤 앱 APK 를 찾지 못했습니다. app/ 을 Flutter 로 빌드하거나 (README 의 LED 컨트롤 도구) downloads/{0} 에 두세요
 app-led-found = LED 컨트롤 앱 APK: {0}
 diag-no-part = 이 기기에는 {0} 파티션이 없습니다 (건너뜀)

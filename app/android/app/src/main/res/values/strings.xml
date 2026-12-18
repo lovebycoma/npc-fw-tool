@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Text shown by the native side (launcher, notification, broadcast results). The UI text is in lib/l10n/app_ko.arb.
+     Default language is Korean, like the installer's src/i18n/ko.ftl; another language is res/values-<code>/strings.xml. -->
+<resources>
+    <string name="app_name">LED 컨트롤</string>
+
+    <string name="err_no_root">루트 권한이 없습니다. Magisk 앱에서 이 앱에 루트를 허락하세요.</string>
+    <string name="err_write">LED 를 쓰지 못했습니다</string>
+    <string name="err_token_wrong">토큰이 없거나 맞지 않습니다. LED 컨트롤 앱에 보이는 토큰을 token 값으로 넣으세요</string>
+    <string name="err_bind">포트 %1$d 를 열지 못했습니다 (다른 앱이 쓰는 중?). 웹훅을 껐습니다</string>
+
+    <string name="notif_channel">웹훅</string>
+    <string name="notif_title">LED 웹훅 동작 중</string>
+    <string name="notif_text">포트 %1$d 에서 요청을 기다립니다</string>
+</resources>

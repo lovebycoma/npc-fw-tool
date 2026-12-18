@@ -50,14 +50,14 @@ mtkclient, fastboot, adb, Python 같은 다른 도구는 필요 없습니다. �
 
 Magisk 판으로 설치하면 빌드할 때 'LED 컨트롤 앱'을 고를 수 있고, 첫 부팅 때 루트 권한이 미리 허락된 상태로 설치됩니다. (vanilla 판에서는 LED sysfs 에 쓸 권한이 없어 동작하지 않습니다.)
 
-APK 만들기 (Android SDK, Gradle 8.9 이상 필요, 저장소 맨 위 폴더에서):
+APK 만들기 (Flutter 3.50 이상과 Android SDK 필요, 저장소 맨 위 폴더에서):
 
 ```sh
-gradle :app:assembleRelease
-cp app/build/outputs/apk/release/app-release.apk downloads/npc-led.apk
+cd app && flutter build apk --release --target-platform android-arm64 && cd ..
+cp app/build/app/outputs/flutter-apk/app-release.apk downloads/npc-led.apk
 ```
 
-`downloads/npc-led.apk` 또는 `app/build/outputs/apk/…`에 APK 가 있으면 빌드 단계의 선택 목록에 나타납니다.
+`downloads/npc-led.apk` 또는 `app/build/app/outputs/flutter-apk/app-release.apk` 가 있으면 (디버그 APK 는 쓰지 않습니다) 빌드 단계의 선택 목록에 나타납니다.
 
 **Tasker 등 자동화 앱에서**
 

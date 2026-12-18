@@ -71,16 +71,24 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: android-actions/setup-android@v3
-      # No wrapper is committed; AGP 8.7 needs Gradle 8.9 or newer.
-      - uses: gradle/actions/setup-gradle@v4
+      # Same Flutter as app/.metadata and app/pubspec.lock were made with.
+      - uses: subosito/flutter-action@v2
         with:
-          gradle-version: "8.10.2"
+          flutter-version: "3.50.3"
+          channel: stable
+      - name: Check
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
       - name: Build APK
-        run: gradle --no-daemon :app:assembleRelease
+        working-directory: app
+        run: flutter build apk --release --target-platform android-arm64
       - name: Package
         run: |
           mkdir dist
-          cp app/build/outputs/apk/release/app-release.apk dist/npc-led.apk
+          cp app/build/app/outputs/flutter-apk/app-release.apk dist/npc-led.apk
       - uses: actions/upload-artifact@v4
         with:
           name: app

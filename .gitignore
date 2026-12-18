@@ -6,7 +6,3 @@
 /target/
 /tests/data/
 
-# LED app (Gradle)
-/app/build/
-/.gradle/
-/local.properties

@@ -10,7 +10,7 @@ The run log is plain terminal output (scrollback); questions appear in place as 
 (`[x]` list, digit = toggle, Enter = confirm) or text input (+Enter). There is no separate documentation —
 **the on-screen text (src/i18n/ko.ftl) is the entire explanation**.
 
-This repository also holds the **LED control app** for the device's card-reader indicator LEDs (`app/`, Kotlin).
+This repository also holds the **LED control app** for the device's card-reader indicator LEDs (`app/`, Flutter UI + Kotlin native side).
 
 ## Structure
 
@@ -37,8 +37,11 @@ src/paths.rs host.rs fmt.rs hash.rs   folder layout, host (USB permissions, driv
 data/magisk/      npc.rc, npc-boot.sh, npc-hide.sh (boot scripts placed in ramdisk overlay.d, embedded in the binary)
 data/modules/     selectable Magisk modules written by us, embedded in the binary. Empty for now: the Toss Front's audio and
                   backlight fixes were specific to that hardware
-app/              LED control app (Kotlin, Gradle): LED access, Tasker-facing broadcast intents, optional local webhook server.
-                  Built separately; the installer includes downloads/npc-led.apk or app/build/outputs/apk/... when present
+app/              LED control app (Flutter): lib/ is the UI (standard Material 3 from material_ui; Expressive only where
+                  Flutter ships it officially, so far IconButton), lib/l10n/app_ko.arb its text. android/.../kotlin/ holds LED
+                  access (root shell), Tasker broadcasts, the boot receiver and the webhook service, which must work without the
+                  Flutter engine; the UI reaches them over the `kr.npcfw.led/led` method channel (MainActivity).
+                  Built separately; the installer includes downloads/npc-led.apk or app/build/app/outputs/flutter-apk/... when present
 tests/            i18n_keys.rs(ko.ftl format, missing keys, unused keys); unit tests live next to the code they cover
 src/terminal.rs   when opened without a terminal (double-click in a file manager), relaunch in the default terminal; on error exit keep the window until Enter
 .github/workflows/release.yml  only on push to main: checks + Linux (static musl) and Windows builds + Release v<version> (once per version)
@@ -96,7 +99,7 @@ must be read from the device during the first connect/backup run, and anything w
 - Magisk, microG and Shizuku Next are always the **latest stable release** (`build/github.rs`): queried at build time, verified with the
   asset digest GitHub provides, `<file>.sha256` left alongside. Offline falls back to the newest verified download.
 - **Korean only for now.** All user-visible text still goes through `tr!()` + `src/i18n/ko.ftl` so other languages are a file copy away.
-  The LED app uses Android string resources (`values-ko/` default) for the same reason.
+  The LED app keeps its UI text in `app/lib/l10n/app_ko.arb` and native text in Android string resources, for the same reason.
 - Never change the host system permanently. If unavoidable, only while running (`/run/udev/rules.d`, `host::cleanup` on exit).
 - No Python. Works on Linux and Windows without external executables (no `fastboot`, no `adb`, no mtkclient).
 - Every download is SHA-256 verified. Every device write is read back and SHA-256 compared (`Session::write_verify`).
