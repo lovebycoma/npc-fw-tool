@@ -90,15 +90,13 @@ http://<기기 주소>:8787/status?token=<토큰>
 | 백업 대조 | GPT 디스크 GUID·배치와 eMMC CID 가 다른 기기의 백업은 거부합니다. |
 | PC | 시스템 설정을 영구적으로 바꾸지 않습니다. |
 
-## 개발
+## 빌드
 
 ```sh
-cargo build --release
-cargo test --release
+cargo build --release   # Rust 1.93 이상
 ```
 
-Rust 1.93 이상. 구조와 기기 관련 사실은 [AGENTS.md](AGENTS.md), 남은 작업은 [TODO.md](TODO.md).
-화면 문구는 [src/i18n/ko.ftl](src/i18n/ko.ftl)에 있으며, 같은 폴더에 `<언어 코드>.ftl`로 복사해 번역하면 다른 언어를 추가할 수 있습니다.
+구조와 기기 관련 사실은 [AGENTS.md](AGENTS.md).
 
 ## 라이선스와 출처
 
