@@ -169,6 +169,9 @@ impl Gpt {
         let (s, u) = (self.part("super"), self.part("userdata"));
         let (rs, ru) = (reference.part("super"), reference.part("userdata"));
         let (Some(s), Some(u), Some(rs), Some(ru)) = (s, u, rs, ru) else { bail!("no super/userdata") };
+        if (s.start, s.count) == (rs.start, rs.count) && (u.start, u.count) == (ru.start, ru.count) {
+            return Ok(());
+        }
         if s.start != rs.start || s.start + s.count != u.start || u.start + u.count != ru.start + ru.count {
             bail!("super/userdata boundary is not a simple move");
         }

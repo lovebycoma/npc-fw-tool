@@ -2,6 +2,7 @@
 
 pub mod avb;
 pub mod bootimg;
+pub mod erofs;
 pub mod ext4;
 pub mod gpt;
 pub mod lp;

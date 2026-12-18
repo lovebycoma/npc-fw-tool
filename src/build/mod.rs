@@ -17,7 +17,7 @@ pub mod modules;
 
 use crate::device::{Backup, vendor_info};
 use crate::download::Pinned;
-use crate::format::{avb, bootimg, ext4, gpt, lp};
+use crate::format::{avb, bootimg, erofs, ext4, gpt, lp};
 use crate::ui::Ctx;
 use crate::{fmt, hash, paths, tr};
 use anyhow::{Context, Result, bail};
@@ -65,8 +65,8 @@ impl Variant {
 }
 
 /// Bump when the build method changes (so old results aren't reused).
-/// 2: vbmeta keeps every stock descriptor and replaces only boot's.
-pub const RECIPE: &str = "2";
+/// 3: vbmeta sets FLAG_VERIFICATION_DISABLED | FLAG_HASHTREE_DISABLED; GKI 2.0 keeps stock vendor/vendor_boot/system_dlkm.
+pub const RECIPE: &str = "3";
 
 /// RECIPE plus a hash of the boot scripts embedded in the binary, so editing them without a
 /// RECIPE bump still invalidates cached builds.
@@ -74,7 +74,6 @@ fn recipe() -> String {
     let h = magisk::embedded_sha256();
     format!("{RECIPE}-{}", &h[..12])
 }
-const KEEP: [&str; 3] = ["system", "vendor", "odm"];
 const GROUP: &str = "rockchip_dynamic_partitions";
 const MIB: u64 = 1 << 20;
 
@@ -329,8 +328,24 @@ pub fn build(ctx: &Ctx, bk: &Backup, variant: Variant, gsi_file: &Path, addons: 
     // ------------------------------------------------- stock backup ---
     ctx.head(tr!("build-check-backup"));
     let boot_name = bk.slot("boot");
+    let init_boot_name = bk.gpt.part(&bk.slot("init_boot")).map(|_| bk.slot("init_boot"));
+    let vendor_boot_name = bk.gpt.part(&bk.slot("vendor_boot")).map(|_| bk.slot("vendor_boot"));
     let vbmeta_name = bk.slot("vbmeta");
-    bk.verify(ctx, &["super.img", &format!("{boot_name}.img"), &format!("{vbmeta_name}.img"), "EFI_part.img", "gpt_tail.img"])?;
+    let mut verify_list = vec![
+        "super.img".to_string(),
+        format!("{boot_name}.img"),
+        format!("{vbmeta_name}.img"),
+        "EFI_part.img".into(),
+        "gpt_tail.img".into(),
+    ];
+    if let Some(n) = &init_boot_name {
+        verify_list.push(format!("{n}.img"));
+    }
+    if let Some(n) = &vendor_boot_name {
+        verify_list.push(format!("{n}.img"));
+    }
+    let verify_refs: Vec<&str> = verify_list.iter().map(String::as_str).collect();
+    bk.verify(ctx, &verify_refs)?;
     let stock_super = bk.file("super.img");
     if !bk.stock() {
         bail!(tr!("build-not-stock"));
@@ -339,18 +354,31 @@ pub fn build(ctx: &Ctx, bk: &Backup, variant: Variant, gsi_file: &Path, addons: 
     let stock_super_size = bk.part("super")?.1 * 512;
     let md = lp::Metadata::read(&mut File::open(&stock_super)?)?;
     let vi = vendor_info(&stock_super, &work)?;
-    if !vi.sepolicy.contains('.') {
+    if vi.sepolicy.is_empty() {
         bail!(tr!("build-no-sepolicy"));
     }
     ctx.ok(tr!("build-vendor", &vi.device, &vi.build, &vi.sepolicy));
     // Logical partition names may carry an A/B slot suffix (system_a); resolve against the stock metadata.
     let sys_name = slot_name(&md, "system");
     let ven_name = slot_name(&md, "vendor");
-    let odm_name = slot_name(&md, "odm");
     let group = md.part(&sys_name).and_then(|p| md.groups.get(p.group)).map(|g| g.0.clone()).unwrap_or_else(|| GROUP.to_string());
     let ven = work.join("vendor.img");
-    let odm = work.join("odm.img");
-    for (name, dest) in [(&ven_name, &ven), (&odm_name, &odm)] {
+    let mut extra_parts: Vec<(&str, String, PathBuf)> = Vec::new();
+    for base in ["odm", "odm_dlkm", "vendor_dlkm", "system_dlkm"] {
+        let nm = slot_name(&md, base);
+        if md.part(&nm).is_some() {
+            extra_parts.push((base, nm, work.join(format!("{base}.img"))));
+        }
+    }
+    let mut keep: Vec<&str> = vec!["system", "vendor"];
+    for (base, _, _) in &extra_parts {
+        keep.push(base);
+    }
+    let mut to_extract: Vec<(&str, &Path)> = vec![(&ven_name, &ven)];
+    for (_, nm, dest) in &extra_parts {
+        to_extract.push((nm, dest));
+    }
+    for (name, dest) in to_extract {
         let part = md.part(name).with_context(|| tr!("build-missing-part", name))?;
         let label = tr!("build-extract", name);
         lp::extract(&stock_super, part, dest, &mut |d, t| {
@@ -382,11 +410,13 @@ pub fn build(ctx: &Ctx, bk: &Backup, variant: Variant, gsi_file: &Path, addons: 
         let have: Vec<&str> = have.iter().filter_map(|n| n.strip_suffix(".cil")).filter(|n| !n.contains("compat")).collect();
         bail!(tr!("build-gsi-no-mapping", &release, &vi.sepolicy, &have.join(" ")));
     }
-    // The vendor's VNDK (= SELinux major version) apex is also needed for vendor HALs to start
-    let vndk = vi.sepolicy.split('.').next().unwrap_or_default();
-    let apex = format!("com.android.vndk.v{vndk}.apex");
-    if !fs.exists(&format!("/system/system_ext/apex/{apex}"))? && !fs.exists(&format!("/system/apex/{apex}"))? {
-        bail!(tr!("build-gsi-no-vndk", &release, vndk));
+    // Pre-Android 15 vendors (30.0..34.0) also need the matching VNDK apex; Android 15+ (YYYYMM like 202404) dropped VNDK.
+    if vi.sepolicy.contains('.') {
+        let vndk = vi.sepolicy.split('.').next().unwrap_or_default();
+        let apex = format!("com.android.vndk.v{vndk}.apex");
+        if !fs.exists(&format!("/system/system_ext/apex/{apex}"))? && !fs.exists(&format!("/system/apex/{apex}"))? {
+            bail!(tr!("build-gsi-no-vndk", &release, vndk));
+        }
     }
     drop(fs);
     if sys_size % 4096 != 0 {
@@ -394,16 +424,47 @@ pub fn build(ctx: &Ctx, bk: &Backup, variant: Variant, gsi_file: &Path, addons: 
     }
     ctx.ok(tr!("build-gsi-ok", &release, &spl, &fmt::bytes(sys_size)));
 
+    let gki2 = init_boot_name.is_some() && vendor_boot_name.is_some();
     // --------------------------------------------------- vendor fstab ---
-    // The fstab file is named after the SoC (fstab.mt6768), not fixed; discover it in the vendor /etc.
-    ctx.head(tr!("build-vendor-fstab"));
-    let vendor_fstab = {
+    // Legacy v0-v2 devices need fstab patched inside vendor; GKI 2.0 devices use vbmeta verification-disabled and
+    // keep stock EROFS vendor/vendor_boot untouched (ref: naver-connect-tool).
+    let vendor_fstab = if gki2 {
+        String::new()
+    } else {
+        ctx.head(tr!("build-vendor-fstab"));
         let f = std::fs::OpenOptions::new().read(true).write(true).open(&ven)?;
-        let mut vfs = ext4::Ext4::open(f)?;
+        enum Fs {
+            Ext4(ext4::Ext4<File>),
+            Erofs(erofs::Erofs),
+        }
+        impl Fs {
+            fn list(&mut self, p: &str) -> Result<Vec<String>> {
+                match self {
+                    Fs::Ext4(x) => x.list_path(p),
+                    Fs::Erofs(x) => x.list_path(p),
+                }
+            }
+            fn read(&mut self, p: &str) -> Result<Vec<u8>> {
+                match self {
+                    Fs::Ext4(x) => x.read_file(p),
+                    Fs::Erofs(x) => x.read_file(p),
+                }
+            }
+            fn overwrite(&mut self, p: &str, d: &[u8]) -> Result<()> {
+                match self {
+                    Fs::Ext4(x) => x.overwrite_same_size(p, d),
+                    Fs::Erofs(x) => x.overwrite_same_size(p, d),
+                }
+            }
+        }
+        let mut vfs = match ext4::Ext4::open(f) {
+            Ok(x) => Fs::Ext4(x),
+            Err(_) => Fs::Erofs(erofs::Erofs::open(std::fs::OpenOptions::new().read(true).write(true).open(&ven)?)?),
+        };
         // The mount fstab is the one that mounts /data; MTK vendors also ship e.g. fstab.enableswap, which sorts first.
         let mut found = None;
-        for n in vfs.list_path("/etc")?.into_iter().filter(|n| n.starts_with("fstab.")) {
-            let data = vfs.read_file(&format!("/etc/{n}"))?;
+        for n in vfs.list("/etc")?.into_iter().filter(|n| n.starts_with("fstab.")) {
+            let data = vfs.read(&format!("/etc/{n}"))?;
             let mounts_data = String::from_utf8_lossy(&data).lines().any(|l| l.split_whitespace().nth(1) == Some("/data"));
             if mounts_data {
                 found = Some((n, data));
@@ -412,13 +473,13 @@ pub fn build(ctx: &Ctx, bk: &Backup, variant: Variant, gsi_file: &Path, addons: 
         }
         let (name, stock_fstab) = found.with_context(|| tr!("build-no-fstab"))?;
         let path = format!("/etc/{name}");
-        let (new, notes) = fstab::patch(&String::from_utf8_lossy(&stock_fstab), &KEEP)?;
+        let (new, notes) = fstab::patch(&String::from_utf8_lossy(&stock_fstab), &keep)?;
         for n in &notes {
             ctx.detail(n);
         }
         let padded = fstab::pad_to(&new, stock_fstab.len())?;
-        vfs.overwrite_same_size(&path, &padded)?;
-        if vfs.read_file(&path)? != padded {
+        vfs.overwrite(&path, &padded)?;
+        if vfs.read(&path)? != padded {
             bail!("vendor fstab verification failed");
         }
         std::fs::write(out.join(&name), &new)?;
@@ -426,52 +487,82 @@ pub fn build(ctx: &Ctx, bk: &Backup, variant: Variant, gsi_file: &Path, addons: 
         name
     };
 
-    // ---------------------------------------------------- boot.img ---
-    ctx.head(tr!("build-boot"));
-    let stock_boot = bootimg::BootImage::parse(&std::fs::read(bk.file(&format!("{boot_name}.img")))?)?;
-    // First-stage fstab in the boot ramdisk; usually the same SoC name, possibly under first_stage_ramdisk/.
-    let rd_fstab_name = [vendor_fstab.clone(), format!("first_stage_ramdisk/{vendor_fstab}")]
-        .into_iter()
-        .find(|n| bootimg::ramdisk_file(&stock_boot, n).is_ok())
-        .with_context(|| tr!("build-no-fstab"))?;
-    let rd_fstab = bootimg::ramdisk_file(&stock_boot, &rd_fstab_name)?;
-    let (rd_new, _) = fstab::patch(&String::from_utf8_lossy(&rd_fstab), &KEEP)?;
-    let boot = bootimg::replace_ramdisk_file(&stock_boot, &rd_fstab_name, rd_new.as_bytes())?;
-    let boot = match mg.as_ref().map(|x| &x.0) {
-        None => boot,
-        Some(m) => {
+    // ----------------------------------------- boot / init_boot / vendor_boot ---
+    let mut vb_replacements: Vec<(&str, Vec<u8>)> = Vec::new();
+    if let Some(ib_name) = init_boot_name.as_ref().filter(|_| gki2) {
+        if let Some(m) = mg.as_ref().map(|x| &x.0) {
+            ctx.head(tr!("build-boot"));
             ctx.info(tr!("build-magisk", &m.version));
-            // SHA-1 in .backup/.magisk = boot.img before Magisk (same meaning as magiskboot's sha1)
-            let orig_sha1 = hash::hex(&sha1::Sha1::digest(boot.to_bytes()));
-            let entries = bootimg::cpio_parse(&bootimg::gunzip(&boot.ramdisk)?)?;
+            let stock_ib = bootimg::BootImage::parse(&std::fs::read(bk.file(&format!("{ib_name}.img")))?)?;
+            let orig_sha1 = hash::hex(&sha1::Sha1::digest(stock_ib.to_bytes()));
+            let (raw_rd, kind) = bootimg::decompress_ramdisk(&stock_ib.ramdisk)?;
+            let entries = bootimg::cpio_parse(&raw_rd)?;
             let patched = m.patch_ramdisk(&entries, &orig_sha1)?;
-            let mut b = boot.clone();
-            b.ramdisk = bootimg::gzip(&bootimg::cpio_build(&patched));
-            ctx.detail(tr!("build-magisk-ramdisk", &fmt::bytes(boot.ramdisk.len() as u64), &fmt::bytes(b.ramdisk.len() as u64)));
-            b
+            let mut ib = stock_ib.clone();
+            ib.ramdisk = bootimg::compress_ramdisk(&bootimg::cpio_build(&patched), kind);
+            ctx.detail(tr!("build-magisk-ramdisk", &fmt::bytes(stock_ib.ramdisk.len() as u64), &fmt::bytes(ib.ramdisk.len() as u64)));
+            let ib_bytes = ib.to_bytes();
+            let chk_ib = bootimg::BootImage::parse(&ib_bytes)?;
+            if !bootimg::ramdisk_file(&chk_ib, ".backup/.magisk").is_ok_and(|c| c.starts_with(b"KEEPVERITY=")) {
+                bail!("init_boot Magisk verification failed");
+            }
+            let (_, ib_sectors) = bk.part(ib_name)?;
+            if ib_bytes.len() as u64 > ib_sectors * 512 {
+                bail!(tr!("build-boot-too-big", &fmt::bytes(ib_bytes.len() as u64), &fmt::bytes(ib_sectors * 512)));
+            }
+            std::fs::write(out.join("init_boot.img"), &ib_bytes)?;
+            vb_replacements.push(("init_boot", ib_bytes));
+            ctx.ok(tr!("build-boot-ok"));
         }
-    };
-    let boot_bytes = boot.to_bytes();
-    let chk = bootimg::BootImage::parse(&boot_bytes)?;
-    if chk.kernel != stock_boot.kernel
-        || chk.second != stock_boot.second
-        || chk.dtb != stock_boot.dtb
-        || chk.recovery_dtbo != stock_boot.recovery_dtbo
-    {
-        bail!("boot.img repack changed kernel/second/dtb");
+    } else {
+        ctx.head(tr!("build-boot"));
+        let stock_boot = bootimg::BootImage::parse(&std::fs::read(bk.file(&format!("{boot_name}.img")))?)?;
+        // First-stage fstab in the boot ramdisk; usually the same SoC name, possibly under first_stage_ramdisk/.
+        let rd_fstab_name = [vendor_fstab.clone(), format!("first_stage_ramdisk/{vendor_fstab}")]
+            .into_iter()
+            .find(|n| bootimg::ramdisk_file(&stock_boot, n).is_ok())
+            .with_context(|| tr!("build-no-fstab"))?;
+        let rd_fstab = bootimg::ramdisk_file(&stock_boot, &rd_fstab_name)?;
+        let (rd_new, _) = fstab::patch(&String::from_utf8_lossy(&rd_fstab), &keep)?;
+        let boot = bootimg::replace_ramdisk_file(&stock_boot, &rd_fstab_name, rd_new.as_bytes())?;
+        let boot = match mg.as_ref().map(|x| &x.0) {
+            None => boot,
+            Some(m) => {
+                ctx.info(tr!("build-magisk", &m.version));
+                // SHA-1 in .backup/.magisk = boot.img before Magisk (same meaning as magiskboot's sha1)
+                let orig_sha1 = hash::hex(&sha1::Sha1::digest(boot.to_bytes()));
+                let (raw_rd, kind) = bootimg::decompress_ramdisk(&boot.ramdisk)?;
+                let entries = bootimg::cpio_parse(&raw_rd)?;
+                let patched = m.patch_ramdisk(&entries, &orig_sha1)?;
+                let mut b = boot.clone();
+                b.ramdisk = bootimg::compress_ramdisk(&bootimg::cpio_build(&patched), kind);
+                ctx.detail(tr!("build-magisk-ramdisk", &fmt::bytes(boot.ramdisk.len() as u64), &fmt::bytes(b.ramdisk.len() as u64)));
+                b
+            }
+        };
+        let boot_bytes = boot.to_bytes();
+        let chk = bootimg::BootImage::parse(&boot_bytes)?;
+        if chk.kernel != stock_boot.kernel
+            || chk.second != stock_boot.second
+            || chk.dtb != stock_boot.dtb
+            || chk.recovery_dtbo != stock_boot.recovery_dtbo
+        {
+            bail!("boot.img repack changed kernel/second/dtb");
+        }
+        if bootimg::ramdisk_file(&chk, &rd_fstab_name)? != rd_new.as_bytes() {
+            bail!("boot.img ramdisk fstab verification failed");
+        }
+        if mg.is_some() && !bootimg::ramdisk_file(&chk, ".backup/.magisk").is_ok_and(|c| c.starts_with(b"KEEPVERITY=")) {
+            bail!("boot.img Magisk verification failed");
+        }
+        let (_, boot_sectors) = bk.part(&boot_name)?;
+        if boot_bytes.len() as u64 > boot_sectors * 512 {
+            bail!(tr!("build-boot-too-big", &fmt::bytes(boot_bytes.len() as u64), &fmt::bytes(boot_sectors * 512)));
+        }
+        std::fs::write(out.join("boot.img"), &boot_bytes)?;
+        vb_replacements.push(("boot", boot_bytes));
+        ctx.ok(tr!("build-boot-ok"));
     }
-    if bootimg::ramdisk_file(&chk, &rd_fstab_name)? != rd_new.as_bytes() {
-        bail!("boot.img ramdisk fstab verification failed");
-    }
-    if mg.is_some() && !bootimg::ramdisk_file(&chk, ".backup/.magisk").is_ok_and(|c| c.starts_with(b"KEEPVERITY=")) {
-        bail!("boot.img Magisk verification failed");
-    }
-    let (_, boot_sectors) = bk.part(&boot_name)?;
-    if boot_bytes.len() as u64 > boot_sectors * 512 {
-        bail!(tr!("build-boot-too-big", &fmt::bytes(boot_bytes.len() as u64), &fmt::bytes(boot_sectors * 512)));
-    }
-    std::fs::write(out.join("boot.img"), &boot_bytes)?;
-    ctx.ok(tr!("build-boot-ok"));
 
     // ------------------------------------------------------ vbmeta ---
     ctx.head(tr!("build-vbmeta"));
@@ -481,26 +572,33 @@ pub fn build(ctx: &Ctx, bk: &Backup, variant: Variant, gsi_file: &Path, addons: 
         ctx.info(tr!("build-key-created", &p.rel(&key_path)));
     }
     // Carry every stock descriptor over unchanged (lk, tee, modem, chained vbmeta_* …: the MTK bootloader may look
-    // any of them up) and replace only boot's, hash or chain, with a hash of the new boot.img. This is the
-    // "device's own vbmeta, flags changed" approach that is known to boot, plus the one partition we rebuilt.
+    // any of them up) and replace only the rebuilt partition hash descriptors.
     let stock_vb = avb::parse(&std::fs::read(bk.file(&format!("{vbmeta_name}.img")))?)?;
-    let mut descs: Vec<Vec<u8>> = Vec::with_capacity(stock_vb.descriptors.len() + 1);
-    let new_boot = avb::HashDesc::new("boot", &boot_bytes).encode();
-    let mut boot_done = false;
+    let mut descs: Vec<Vec<u8>> = Vec::with_capacity(stock_vb.descriptors.len() + vb_replacements.len());
+    let mut done_parts = Vec::new();
     for d in &stock_vb.descriptors {
-        if d.partition.as_deref() == Some("boot") {
-            if !boot_done {
-                descs.push(new_boot.clone());
-                boot_done = true;
+        if let Some((_, bytes)) = d.partition.as_deref().and_then(|p| vb_replacements.iter().find(|(n, _)| *n == p)) {
+            let pname = d.partition.as_deref().unwrap();
+            if !done_parts.contains(&pname) {
+                descs.push(avb::HashDesc::new(pname, bytes).encode());
+                done_parts.push(pname);
             }
         } else {
             descs.push(d.raw.clone());
         }
     }
-    if !boot_done {
-        descs.push(new_boot);
+    for (pname, bytes) in &vb_replacements {
+        if !done_parts.contains(pname) {
+            descs.push(avb::HashDesc::new(pname, bytes).encode());
+        }
     }
-    let mut vb = avb::make_vbmeta_raw(&key, &descs, stock_vb.flags | avb::FLAG_HASHTREE_DISABLED, stock_vb.rollback_index, 4096)?;
+    let mut vb = avb::make_vbmeta_raw(
+        &key,
+        &descs,
+        stock_vb.flags | avb::FLAG_HASHTREE_DISABLED | avb::FLAG_VERIFICATION_DISABLED,
+        stock_vb.rollback_index,
+        4096,
+    )?;
     avb::verify(&vb, &key)?;
     let (_, vb_sectors) = bk.part(&vbmeta_name)?;
     vb.resize((vb_sectors * 512) as usize, 0);
@@ -510,7 +608,10 @@ pub fn build(ctx: &Ctx, bk: &Backup, variant: Variant, gsi_file: &Path, addons: 
     // ------------------------------------------------------ layout ---
     ctx.head(tr!("build-layout"));
     let payload = work.join("npc_magisk.img");
-    let mut images: Vec<(&str, &Path)> = vec![(sys_name.as_str(), &sys), (ven_name.as_str(), &ven), (odm_name.as_str(), &odm)];
+    let mut images: Vec<(&str, &Path)> = vec![(sys_name.as_str(), &sys), (ven_name.as_str(), &ven)];
+    for (_, nm, dest) in &extra_parts {
+        images.push((nm.as_str(), dest.as_path()));
+    }
     if let Some((m, a)) = &mg {
         std::fs::write(&payload, m.payload(&a.modules, &a.apps)?)?;
         images.push((magisk::PART, &payload));
@@ -619,6 +720,8 @@ pub fn build(ctx: &Ctx, bk: &Backup, variant: Variant, gsi_file: &Path, addons: 
     for rel in [
         "super.img",
         "boot.img",
+        "init_boot.img",
+        "vendor_boot.img",
         "vbmeta.img",
         "partitions.tsv",
         "manifest.txt",

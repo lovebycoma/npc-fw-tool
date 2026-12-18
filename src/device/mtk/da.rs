@@ -22,7 +22,6 @@ const MAGIC: u32 = 0xFEEE_EEEF;
 
 // XFlash data-type tags.
 const DT_PROTOCOL_FLOW: u32 = 0x0000_0001;
-const DT_MESSAGE: u32 = 0x0000_0002;
 
 // XFlash command ids (MTK DA "V5"), from the public protocol. Stage-1 bring-up: device sends a raw 0xC0, host sends a
 // framed SYNC_SIGNAL (no reply read), then SETUP_ENVIRONMENT and SETUP_HW_INIT, then the device sends SYNC_SIGNAL back
@@ -33,12 +32,16 @@ const CMD_SETUP_HW_INIT: u32 = 0x0001_0101;
 const CMD_DEVICE_CTRL: u32 = 0x0001_0009;
 const CMD_READ_DATA: u32 = 0x0001_0005;
 const CMD_WRITE_DATA: u32 = 0x0001_0004;
+const CMD_SHUTDOWN: u32 = 0x0001_0007;
 const CMD_BOOT_TO: u32 = 0x0001_0008;
 const CMD_INIT_EXT_RAM: u32 = 0x0001_000A;
 // DEVICE_CTRL sub-commands.
 const SUB_SET_CHECKSUM_LEVEL: u32 = 0x0002_0003;
 const SUB_GET_EMMC_INFO: u32 = 0x0004_0001;
 const SUB_GET_CONNECTION_AGENT: u32 = 0x0004_000A;
+const SUB_CUSTOM_ACK: u32 = 0x000F_0000;
+const SUB_CUSTOM_READREGISTER: u32 = 0x000F_0002;
+const SUB_CUSTOM_WRITEREGISTER: u32 = 0x000F_0004;
 
 // Storage selector for READ_DATA/WRITE_DATA.
 const STORAGE_EMMC: u32 = 0x1;
@@ -81,6 +84,10 @@ pub struct Da {
     poisoned: bool,
     /// Connection agent reported by stage-1: "brom" (DRAM down) or "preloader" (DRAM already up).
     pub agent: String,
+    /// Stage-2 DA body and load address, kept so `da_x.bin` can be patched and loaded lazily.
+    da2: Vec<u8>,
+    da2_addr: u32,
+    ext_loaded: bool,
 }
 
 /// Extracts the EMI (DRAM settings) blob from a preloader image, the way the public tools do it: find the GFH header
@@ -160,6 +167,114 @@ fn parse_da(da: &[u8], da_code: u16) -> Result<(DaRegion, DaRegion)> {
     bail!("DA image has no entry for SoC code {da_code:#06x}")
 }
 
+/// Patches `da_x.bin` with stage-2 Thumb function addresses (`register_devctrl`, eMMC helpers) and `EFUSE_ADDR`.
+fn patch_da_ext(da_ext: &[u8], da2: &[u8], da2_addr: u32) -> Result<Vec<u8>> {
+    let find = |pat: &[u8]| da2.windows(pat.len()).position(|w| w == pat);
+    let thumb = |off: Option<usize>| off.map_or(0, |o| (o as u32 + da2_addr) | 1);
+
+    let register_devctrl = thumb(find(&[0x38, 0xB5, 0x05, 0x46, 0x0C, 0x20]));
+    if register_devctrl == 0 {
+        bail!("da_x.bin: register_devctrl pattern not found in stage-2 DA");
+    }
+    let mmc_get_card = thumb(
+        find(&[0x4B, 0x4F, 0xF4, 0x3C, 0x72])
+            .map(|o| o - 1)
+            .or_else(|| find(&[0xA3, 0xEB, 0x00, 0x13, 0x18, 0x1A, 0x02, 0xEB, 0x00, 0x10]).map(|o| o - 10)),
+    );
+    let mut mmc_set_part_config = None;
+    let mut pos = 0;
+    let pat_part = [0xC3, 0x69, 0x0A, 0x46, 0x10, 0xB5];
+    while let Some(rel) = da2[pos..].windows(pat_part.len()).position(|w| w == pat_part) {
+        let abs = pos + rel;
+        if da2.get(abs + 20..abs + 22) == Some(&[0xB3, 0x21]) {
+            mmc_set_part_config = Some(abs);
+            break;
+        }
+        pos = abs + 1;
+    }
+    let mmc_set_part_config = thumb(mmc_set_part_config.or_else(|| find(&[0xC3, 0x69, 0x13, 0xF0, 0x01, 0x03])));
+    let mmc_rpmb_send_command =
+        thumb(find(&[0xF8, 0xB5, 0x06, 0x46, 0x9D, 0xF8, 0x18, 0x50]).or_else(|| find(&[0x2D, 0xE9, 0xF0, 0x41, 0x4F, 0xF6, 0xFD, 0x74])));
+
+    let mut out = da_ext.to_vec();
+    let patch_slot = |buf: &mut [u8], marker: u32, val: u32| -> bool {
+        let m = marker.to_le_bytes();
+        if let Some(p) = buf.windows(4).position(|w| w == m) {
+            buf[p..p + 4].copy_from_slice(&val.to_le_bytes());
+            true
+        } else {
+            false
+        }
+    };
+    if !patch_slot(&mut out, 0x1111_1111, register_devctrl) || !patch_slot(&mut out, 0x2222_2222, mmc_get_card) {
+        bail!("da_x.bin: missing patch slots");
+    }
+    patch_slot(&mut out, 0x3333_3333, mmc_set_part_config);
+    patch_slot(&mut out, 0x4444_4444, mmc_rpmb_send_command);
+    patch_slot(&mut out, 0x5555_5555, 0); // ufshcd_queuecommand (eMMC device)
+    patch_slot(&mut out, 0x6666_6666, 0); // ufshcd_get_free_tag
+    patch_slot(&mut out, 0x7777_7777, 0); // ptr_g_ufs_hba
+    patch_slot(&mut out, 0x8888_8888, pins::EFUSE_ADDR);
+    Ok(out)
+}
+
+/// Patches stage-1 and stage-2 DA security checks (so `da_x.bin` can be booted by `unlock`) and updates the
+/// stage-2 SHA-256 embedded in stage-1.
+fn patch_da(da1: &mut [u8], da2: &mut [u8]) {
+    use sha2::{Digest, Sha256};
+
+    let orig_hash: [u8; 32] = Sha256::digest(&*da2).into();
+    let replace = |buf: &mut [u8], pat: &[u8], rep: &[u8]| {
+        if let Some(i) = buf.windows(pat.len()).position(|w| w == pat) {
+            buf[i..i + rep.len()].copy_from_slice(rep);
+        }
+    };
+
+    let common: &[(&[u8], &[u8])] = &[
+        (&[0xA3, 0x68, 0x7B, 0xB1, 0x28, 0x46], &[0x01, 0x23, 0xA3, 0x60, 0x28, 0x46]),
+        (
+            &[0xB3, 0xF5, 0x80, 0x7F, 0x01, 0xD1],
+            &[0xB3, 0xF5, 0x80, 0x7F, 0x01, 0xD1, 0x4F, 0xF0, 0x00, 0x00, 0x4F, 0xF0, 0x00, 0x00, 0x70, 0x47],
+        ),
+        (
+            &[0xB3, 0xF5, 0x80, 0x7F, 0x04, 0xBF, 0x4F, 0xF4, 0x80, 0x73, 0x05, 0xF0, 0x11, 0xB8, 0x4F, 0xF0, 0xFF, 0x30, 0x70, 0x47],
+            &[0xB3, 0xF5, 0x80, 0x7F, 0x04, 0xBF, 0x4F, 0xF4, 0x80, 0x73, 0x4F, 0xF0, 0x00, 0x00, 0x4F, 0xF0, 0x00, 0x00, 0x70, 0x47],
+        ),
+        (&[0x10, 0xB5, 0x0C, 0x68, 0x02, 0x68], &[0x10, 0xB5, 0x01, 0x20, 0x10, 0xBD]),
+        (&[0x08, 0xB5, 0x10, 0x4B, 0x7B, 0x44, 0x1B, 0x68, 0x1B, 0x68], &[0x00, 0x20, 0x70, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+        (
+            &[0xF0, 0xB5, 0x8B, 0xB0, 0x02, 0xAE, 0x20, 0x25, 0x0C, 0x46, 0x07, 0x46],
+            &[0x00, 0x20, 0x70, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x53, 0x74, 0x61, 0x72, 0x74],
+        ),
+        (&[0xFF, 0xC0, 0xF3, 0x40, 0x00, 0x08, 0xBD], &[0xFF, 0x4F, 0xF0, 0x00, 0x00, 0x08, 0xBD]),
+    ];
+    for &(pat, rep) in common {
+        replace(da2, pat, rep);
+        replace(da1, pat, rep);
+    }
+    replace(da2, &[0x01, 0x2B, 0x03, 0xD1, 0x01, 0x23], &[0x00, 0x00, 0x00, 0x00]);
+    // Patch cmd_boot_to hash check (0xC0070004 -> 0), security/anti-rollback, register R/W, write-not-allowed.
+    replace(da2, &[0x01, 0x23, 0x03, 0x60, 0x00, 0x20, 0x70, 0x47, 0x70, 0xB5], &[0x00, 0x23]);
+    replace(da2, &0xC007_0004u32.to_le_bytes(), &[0, 0, 0, 0]);
+    replace(da2, &0xC002_0053u32.to_le_bytes(), &[0, 0, 0, 0]);
+    replace(da2, &0xC004_000Du32.to_le_bytes(), &[0, 0, 0, 0]);
+    replace(
+        da2,
+        &[0x02, 0x4B, 0x18, 0x68, 0xC0, 0xF3, 0x40, 0x00, 0x70, 0x47],
+        &[0x02, 0x4B, 0x18, 0x68, 0x4F, 0xF0, 0x00, 0x00, 0x70, 0x47],
+    );
+    while let Some(i) = da2.windows(8).position(|w| w == [0x37, 0xB5, 0x00, 0x23, 0x04, 0x46, 0x02, 0xA8]) {
+        da2[i..i + 8].copy_from_slice(&[0x37, 0xB5, 0x00, 0x20, 0x03, 0xB0, 0x30, 0xBD]);
+    }
+
+    replace(da1, &[0x1F, 0xB5, 0x00, 0x23, 0x01, 0xA8, 0x00, 0x93, 0x00, 0xF0], &[0x00, 0x20, 0x70, 0x47]);
+    replace(da1, &[0x04, 0x00, 0x07, 0xC0], &[0x00, 0x00, 0x00, 0x00]);
+    replace(da1, &[0xCC, 0xF2, 0x07, 0x09], &[0x4F, 0xF0, 0x00, 0x09]);
+
+    let new_hash: [u8; 32] = Sha256::digest(&*da2).into();
+    replace(da1, &orig_hash, &new_hash);
+}
+
 impl Da {
     /// Boots the DA on a device already in BootROM mode and reads eMMC geometry.
     ///
@@ -168,13 +283,26 @@ impl Da {
     pub fn start(ctx: &Ctx, mut usb: Usb, da: &[u8], emi: Option<&[u8]>) -> Result<Da> {
         use super::brom;
         let (s1, s2) = parse_da(da, pins::DA_CODE)?;
-        let s1_data = da.get(s1.file_off as usize..(s1.file_off as usize + s1.len as usize)).context("DA stage-1 region out of range")?;
+        let mut s1_data =
+            da.get(s1.file_off as usize..(s1.file_off as usize + s1.len as usize)).context("DA stage-1 region out of range")?.to_vec();
+        let s2_body_len = s2.len.checked_sub(s2.sig_len).context("DA stage-2 signature longer than region")?;
+        let mut s2_data =
+            da.get(s2.file_off as usize..(s2.file_off as usize + s2_body_len as usize)).context("DA stage-2 region out of range")?.to_vec();
+        patch_da(&mut s1_data, &mut s2_data);
         // Stage 1: BootROM loads the stage-1 DA into SRAM and jumps to it.
         ctx.detail(tr!("mtk-da-stage1", &fmt::bytes(s1.len as u64), &format!("{:#010x}", s1.load_addr)));
-        let csum = brom::send_da(&mut usb, s1.load_addr, s1_data, s1.sig_len).context("send DA stage-1")?;
+        let csum = brom::send_da(&mut usb, s1.load_addr, &s1_data, s1.sig_len).context("send DA stage-1")?;
         ctx.detail(tr!("mtk-da-checksum", &format!("{csum:#06x}")));
         brom::jump_da(&mut usb, s1.load_addr).context("jump DA stage-1")?;
-        let mut d = Da { usb, info: EmmcInfo::default(), poisoned: false, agent: String::new() };
+        let mut d = Da {
+            usb,
+            info: EmmcInfo::default(),
+            poisoned: false,
+            agent: String::new(),
+            da2: Vec::new(),
+            da2_addr: s2.load_addr,
+            ext_loaded: false,
+        };
         // Stage-1 announces itself with a single raw 0xC0 byte. The host answers with a framed SYNC_SIGNAL (and reads
         // nothing back for it), then runs the setup commands; the device echoes SYNC_SIGNAL once stage-1 is fully up.
         d.usb.set_timeout(Duration::from_secs(5));
@@ -219,12 +347,54 @@ impl Da {
             d.send_emi(emi)?;
             ctx.ok(tr!("mtk-da-dram-ok"));
         }
-        let s2_data = da.get(s2.file_off as usize..(s2.file_off as usize + s2.len as usize)).context("DA stage-2 region out of range")?;
-        ctx.detail(tr!("mtk-da-stage2", &fmt::bytes(s2.len as u64), &format!("{:#010x}", s2.load_addr)));
-        d.boot_to(s2.load_addr, s2_data)?;
+        ctx.detail(tr!("mtk-da-stage2", &fmt::bytes(s2_data.len() as u64), &format!("{:#010x}", s2.load_addr)));
+        d.boot_to(s2.load_addr, &s2_data)?;
+        d.da2 = s2_data;
         ctx.ok(tr!("mtk-da-stage2-ok"));
         d.info = d.read_emmc_info().context("eMMC info")?;
         Ok(d)
+    }
+
+    /// Patches `da_x.bin` with stage-2 symbol addresses and loads it at `DA_EXT_ADDR` (idempotent).
+    pub fn load_extension(&mut self, da_ext: &[u8]) -> Result<()> {
+        if self.ext_loaded {
+            return Ok(());
+        }
+        let patched = patch_da_ext(da_ext, &self.da2, self.da2_addr)?;
+        self.boot_to(pins::DA_EXT_ADDR, &patched).context("boot da_x.bin")?;
+        let ack = self.devctrl_get(SUB_CUSTOM_ACK).context("da_x.bin ACK")?;
+        if ack != 0xA1A2_A3A4u32.to_le_bytes() {
+            bail!("unexpected da_x.bin ACK: {:02x?}", ack);
+        }
+        self.ext_loaded = true;
+        Ok(())
+    }
+
+    /// Reads one 32-bit hardware register via the loaded `da_x.bin` extension.
+    pub fn read_reg32(&mut self, addr: u32) -> Result<u32> {
+        self.send_u32(DT_PROTOCOL_FLOW, CMD_DEVICE_CTRL)?;
+        self.expect_ok("device_ctrl")?;
+        self.send_u32(DT_PROTOCOL_FLOW, SUB_CUSTOM_READREGISTER)?;
+        self.expect_ok("custom_readregister")?;
+        self.send_u32(DT_PROTOCOL_FLOW, addr)?;
+        self.send_u32(DT_PROTOCOL_FLOW, 1)?;
+        let (_, d) = self.recv()?;
+        self.expect_ok("custom_readregister end")?;
+        if d.len() < 4 {
+            bail!("short register read ({} bytes)", d.len());
+        }
+        Ok(u32::from_le_bytes(d[..4].try_into().unwrap()))
+    }
+
+    /// Writes one 32-bit hardware register via the loaded `da_x.bin` extension.
+    pub fn write_reg32(&mut self, addr: u32, val: u32) -> Result<()> {
+        self.send_u32(DT_PROTOCOL_FLOW, CMD_DEVICE_CTRL)?;
+        self.expect_ok("device_ctrl")?;
+        self.send_u32(DT_PROTOCOL_FLOW, SUB_CUSTOM_WRITEREGISTER)?;
+        self.expect_ok("custom_writeregister")?;
+        self.send_u32(DT_PROTOCOL_FLOW, addr)?;
+        self.send_u32(DT_PROTOCOL_FLOW, val)?;
+        self.expect_ok("custom_writeregister end")
     }
 
     /// INIT_EXT_RAM: command (+status), the EMI length as its own frame (no status), then the blob (+one status).
@@ -478,9 +648,11 @@ impl Da {
             d.send_bytes(DT_PROTOCOL_FLOW, &param)?;
             d.expect_ok("write_data param")?;
             d.usb.set_timeout(Duration::from_secs(60));
-            // Checksums are disabled in setup(), so each packet is acknowledged by a plain status frame.
-            for chunk in data.chunks(1024 * 1024) {
-                d.send_bytes(DT_MESSAGE, chunk)?;
+            for chunk in data.chunks(512 * 1024) {
+                let csum: u32 = chunk.iter().map(|&b| b as u32).sum::<u32>() & 0xFFFF;
+                d.send_u32(DT_PROTOCOL_FLOW, 0)?;
+                d.send_u32(DT_PROTOCOL_FLOW, csum)?;
+                d.send_bytes(DT_PROTOCOL_FLOW, chunk)?;
                 d.expect_ok("write_data chunk")?;
             }
             d.usb.set_timeout(Duration::from_secs(10));
@@ -489,10 +661,17 @@ impl Da {
     }
 
     /// Reboots the device.
+    /// Reboots the device into Android (`SHUTDOWN` with `bootmode = 1` = home screen).
     pub fn reboot(&mut self) -> Result<()> {
-        // DA shutdown-with-reboot; exact command unverified. Fall back to dropping the connection.
-        let _ = self.send_u32(DT_PROTOCOL_FLOW, 0x0000_0002);
-        Ok(())
+        self.send_u32(DT_PROTOCOL_FLOW, CMD_SHUTDOWN)?;
+        self.expect_ok("shutdown")?;
+        let mut p = [0u8; 32];
+        // [hasflags=1, enablewdt=1, async_mode=0, bootmode=1 (HOME_SCREEN), dl_bit=0, dont_resetrtc=0, leaveusb=0, 0]
+        p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        p[4..8].copy_from_slice(&1u32.to_le_bytes());
+        p[12..16].copy_from_slice(&1u32.to_le_bytes());
+        self.send_bytes(DT_PROTOCOL_FLOW, &p)?;
+        self.expect_ok("shutdown param")
     }
 }
 

@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 
 pub const FLAG_HASHTREE_DISABLED: u32 = 1;
+pub const FLAG_VERIFICATION_DISABLED: u32 = 2;
 const ALG_SHA256_RSA4096: u32 = 2;
 const TAG_HASH: u64 = 2;
 const TAG_CHAIN: u64 = 4;

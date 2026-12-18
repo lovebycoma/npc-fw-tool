@@ -248,12 +248,8 @@ fn flash(ctx: &Ctx, s: &mut Session, bk: &Backup, b: &build::Build) -> Result<()
     let part = |n: &str| slot_part(&tsv, n).with_context(|| format!("no {n} in partitions.tsv"));
 
     // The bootloader must already be unlocked (the unlock step), or the device will reject an unsigned boot/vbmeta.
-    {
-        let (start, _) = s.gpt.part("seccfg").map(|p| (p.start, p.count)).context(tr!("unlock-no-seccfg"))?;
-        let sector = s.read_vec(start, 1)?;
-        if !device::unlock::Seccfg::parse(&sector).map(|c| c.is_unlocked()).unwrap_or(false) {
-            bail!(tr!("flash-need-unlock"));
-        }
+    if !device::unlock::is_unlocked(ctx, s).unwrap_or(false) {
+        bail!(tr!("flash-need-unlock"));
     }
 
     ctx.info(tr!("flash-plan", b.get("desc")?, &b.name(), &bk.name));
@@ -270,11 +266,24 @@ fn flash(ctx: &Ctx, s: &mut Session, bk: &Backup, b: &build::Build) -> Result<()
         s.write_verify(ctx, "gpt_primary", 0, Src::Bytes(&target_primary))?;
     }
     s.write_verify(ctx, "super", b.num("super_start")?, Src::File(&b.dir.join("super.img")))?;
-    s.write_verify(ctx, "boot", part("boot")?.0, Src::File(&b.dir.join("boot.img")))?;
+    for (img, pname) in [("boot.img", "boot"), ("init_boot.img", "init_boot"), ("vendor_boot.img", "vendor_boot")] {
+        let p = b.dir.join(img);
+        if p.exists() {
+            s.write_verify(ctx, pname, part(pname)?.0, Src::File(&p))?;
+        } else if let Ok((start, _)) = part(pname) {
+            let stock = bk.file(&format!("{}.img", bk.slot(pname)));
+            if stock.is_file() {
+                s.write_verify(ctx, pname, start, Src::File(&stock))?;
+            }
+        }
+    }
     s.write_verify(ctx, "vbmeta", part("vbmeta")?.0, Src::File(&b.dir.join("vbmeta.img")))?;
-    // The GSI cannot use stock encrypted data, so wipe metadata and the head of userdata (Android reformats on first boot).
+    // The GSI cannot use stock encrypted data, so wipe the head of userdata (Android reformats on first boot).
+    // Restore stock f2fs metadata instead of zeroing it: first-stage init may not format a zeroed metadata partition.
     if let Ok((mt, mc)) = part("metadata") {
-        s.write_verify(ctx, "metadata", mt, Src::Zeros(mc))?;
+        let stock_meta = bk.file("metadata.img");
+        let src = if stock_meta.is_file() { Src::File(&stock_meta) } else { Src::Zeros(mc) };
+        s.write_verify(ctx, "metadata", mt, src)?;
     }
     s.write_verify(ctx, "userdata", part("userdata")?.0, Src::Zeros(64 * 2048))?;
     s.reload_gpt()?;

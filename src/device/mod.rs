@@ -8,7 +8,7 @@ pub mod unlock;
 pub mod usb;
 
 use crate::format::gpt::{self, Gpt};
-use crate::format::{ext4, lp};
+use crate::format::{erofs, ext4, lp};
 use crate::ui::{Ctx, Panel};
 use crate::{download, fmt, hash, host, paths, pins, tr};
 use anyhow::{Context, Result, anyhow, bail};
@@ -99,6 +99,7 @@ fn windows_driver(ctx: &Ctx) -> Result<()> {
 /// lazily by the unlock step, not here.
 pub fn connect(ctx: &Ctx) -> Result<Session> {
     let p = paths::get();
+    let payload = std::fs::read(download::fetch(ctx, &pins::PAYLOAD, &p.downloads)?)?;
     let da_img = std::fs::read(download::fetch(ctx, &pins::DA, &p.downloads)?)?;
     let mut asked = false;
     let mut shown = false;
@@ -189,10 +190,16 @@ pub fn connect(ctx: &Ctx) -> Result<Session> {
             ctx.detail(tr!("mtk-hwcode", &format!("{hw:#06x}")));
             let secure = cfg & (mtk::brom::TGT_SBC | mtk::brom::TGT_SLA | mtk::brom::TGT_DAA);
             ctx.detail(tr!("mtk-target-config", &format!("{cfg:#010x}"), &format!("{secure:#x}")));
-            // Stage-2 runs from DRAM, which the DA brings up only with this model's EMI settings. On this device the
-            // BootROM refuses memory reads and stage-1 cannot read storage, so the settings cannot be taken from the
-            // device; they come from a stock preloader image the user places in downloads/ (model-specific, pinned).
-            let emi = find_emi(ctx, &p.downloads);
+            // Stage-2 runs from DRAM, which the DA brings up only with this model's EMI settings. Prefer a preloader
+            // already in downloads/; if none is present, use the kamakiri2 BootROM bypass to unlock READ32 and dump
+            // the preloader left in SRAM at PRELOADER_ADDR, saving it to downloads/ for future runs.
+            let emi = find_emi(ctx, &p.downloads).or_else(|| {
+                let dumped = dump_emi_from_sram(ctx, &mut usbdev, &payload, &p.downloads);
+                if dumped.is_none() {
+                    ctx.warn(tr!("mtk-emi-missing", &paths::get().rel(&p.downloads)));
+                }
+                dumped
+            });
             ctx.info(tr!("mtk-loading-da", pins::DA.name));
             Da::start(ctx, usbdev, &da_img, emi.as_deref()).context(tr!("mtk-da-failed"))?
         };
@@ -236,8 +243,35 @@ fn find_emi(ctx: &Ctx, downloads: &Path) -> Option<Vec<u8>> {
             return Some(emi);
         }
     }
-    ctx.warn(tr!("mtk-emi-missing", &paths::get().rel(downloads)));
     None
+}
+
+/// Runs the BootROM kamakiri2 bypass, dumps the preloader from SRAM, extracts its EMI, and caches the dumped
+/// preloader in `downloads/preloader-sram.bin` so subsequent runs do not need to re-run the bypass.
+fn dump_emi_from_sram(ctx: &Ctx, usb: &mut Usb, payload: &[u8], downloads: &Path) -> Option<Vec<u8>> {
+    ctx.info(tr!("mtk-brom-bypass"));
+    if let Err(e) = mtk::brom::bypass(usb, payload) {
+        ctx.warn(tr!("mtk-brom-bypass-fail", &format!("{e:#}")));
+        return None;
+    }
+    let pl = match mtk::brom::dump_preloader(ctx, usb) {
+        Ok(pl) => pl,
+        Err(e) => {
+            ctx.warn(tr!("mtk-brom-bypass-fail", &format!("{e:#}")));
+            return None;
+        }
+    };
+    let emi = match mtk::da::extract_emi(&pl) {
+        Ok(emi) => emi,
+        Err(e) => {
+            ctx.warn(tr!("mtk-brom-bypass-fail", &format!("{e:#}")));
+            return None;
+        }
+    };
+    let out = downloads.join("preloader-sram.bin");
+    let _ = std::fs::write(&out, &pl);
+    ctx.ok(tr!("mtk-brom-bypass-ok", &paths::get().rel(&out), &fmt::bytes(emi.len() as u64)));
+    Some(emi)
 }
 
 pub enum Src<'a> {
@@ -306,6 +340,18 @@ impl Session {
         self.da.poisoned()
     }
 
+    pub(super) fn load_extension(&mut self, da_ext: &[u8]) -> Result<()> {
+        self.da.load_extension(da_ext)
+    }
+
+    pub(super) fn read_reg32(&mut self, addr: u32) -> Result<u32> {
+        self.da.read_reg32(addr)
+    }
+
+    pub(super) fn write_reg32(&mut self, addr: u32, val: u32) -> Result<()> {
+        self.da.write_reg32(addr, val)
+    }
+
     /// Strict check before writing anything from a backup: same GPT family **and** the same eMMC CID.
     /// A backup without a recorded CID, or a device whose CID reads as blank, is refused.
     pub fn owns(&self, bk: &Backup) -> Result<()> {
@@ -372,7 +418,7 @@ impl Session {
         if self.unlock_used {
             bail!("unlock: this session already made its one seccfg write — refusing another");
         }
-        unlock::check_candidate(before, after)?;
+        unlock::check_candidate_with(before, after, Some(self))?;
         let (start, _) = self.seccfg().context(tr!("unlock-no-seccfg"))?;
         if self.read_vec(start, 1)? != before {
             bail!("unlock: seccfg changed since it was read — refusing");
@@ -473,21 +519,33 @@ impl Backup {
 
     /// Fills stock info once for a complete old-format backup (no info.txt); images untouched.
     fn fill_info(&mut self) {
-        if !self.info.is_empty() || !self.complete() {
+        if !self.info.is_empty() && !(self.info.get("stock_super").is_some_and(|v| v == "no") && !self.info.contains_key("stock_build")) {
+            return;
+        }
+        if !self.complete() {
             return;
         }
         let Ok(v) = vendor_info(&self.file("super.img"), &paths::get().work) else { return };
-        let info: Vec<(&str, String)> = vec![
-            ("created", "-".into()),
-            ("disk_guid", self.gpt.guid_string()),
-            ("userdata", if self.userdata_included() { "yes".into() } else { "skipped".into() }),
-            ("stock_build", v.build),
-            ("vendor_device", v.device),
-            ("vendor_sepolicy", v.sepolicy),
-            ("stock_super", if v.stock_layout { "yes".into() } else { "no".into() }),
-        ];
-        if std::fs::write(self.file("info.txt"), fmt::kv_write(&info)).is_ok() {
-            self.info = info.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let mut info: Vec<(String, String)> = self.info.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let set = |list: &mut Vec<(String, String)>, k: &str, val: String| {
+            if let Some(p) = list.iter_mut().find(|(x, _)| x == k) {
+                p.1 = val;
+            } else {
+                list.push((k.to_string(), val));
+            }
+        };
+        if info.is_empty() {
+            set(&mut info, "created", "-".into());
+            set(&mut info, "disk_guid", self.gpt.guid_string());
+            set(&mut info, "userdata", if self.userdata_included() { "yes".into() } else { "skipped".into() });
+        }
+        set(&mut info, "stock_build", v.build);
+        set(&mut info, "vendor_device", v.device);
+        set(&mut info, "vendor_sepolicy", v.sepolicy);
+        set(&mut info, "stock_super", if v.stock_layout { "yes".into() } else { "no".into() });
+        let pairs: Vec<(&str, String)> = info.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        if std::fs::write(self.file("info.txt"), fmt::kv_write(&pairs)).is_ok() {
+            self.info = info.into_iter().collect();
         }
     }
 
@@ -582,9 +640,12 @@ pub fn vendor_info(super_img: &Path, work: &Path) -> Result<VendorInfo> {
     let vp = work.join("vendor-probe.img");
     lp::extract(super_img, v, &vp, &mut |_, _| Ok(()))?;
     let r = (|| {
-        let mut fs = ext4::Ext4::open(File::open(&vp)?)?;
-        let props = fs.read_file("/build.prop")?;
-        let sep = fs.read_file("/etc/selinux/plat_sepolicy_vers.txt").unwrap_or_default();
+        let (props, sep) = if let Ok(mut fs) = ext4::Ext4::open(File::open(&vp)?) {
+            (fs.read_file("/build.prop")?, fs.read_file("/etc/selinux/plat_sepolicy_vers.txt").unwrap_or_default())
+        } else {
+            let mut fs = erofs::Erofs::open(File::open(&vp)?)?;
+            (fs.read_file("/build.prop")?, fs.read_file("/etc/selinux/plat_sepolicy_vers.txt").unwrap_or_default())
+        };
         Ok(VendorInfo {
             device: ext4::prop(&props, "ro.product.vendor.device").unwrap_or_default(),
             build: ext4::prop(&props, "ro.vendor.build.version.incremental").unwrap_or_default(),

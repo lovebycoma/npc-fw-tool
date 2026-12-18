@@ -9,13 +9,12 @@
 //! first real run must confirm that the parsed record round-trips and that the device reports `unlocked` afterwards.
 
 use super::Session;
-use crate::pins;
-use crate::tr;
 use crate::ui::Ctx;
-use anyhow::{Result, bail};
+use crate::{download, paths, pins, tr};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
-const MAGIC: u32 = 0x4D4D_4D4C;
+const MAGIC: u32 = 0x4D4D_4D4D;
 const VERSION: u32 = 4;
 /// Lock-state value meaning "unlocked" in the V4 record.
 const UNLOCK: u32 = 3;
@@ -25,21 +24,32 @@ const OFF_VERSION: usize = 4;
 const OFF_SIZE: usize = 8;
 const OFF_LOCK_STATE: usize = 12;
 const OFF_CRITICAL: usize = 16;
-/// The record ends with a 32-byte SHA-256 over everything before it.
+/// The record ends with a 32-byte (plain or SEJ-encrypted) SHA-256 over everything before it.
 const HASH_LEN: usize = 32;
 
 fn u32le(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HashMode {
+    Plain,
+    SejHw { legacy: bool, xor_iv: bool },
+}
+
 /// A parsed V4 seccfg record (held as the full 512-byte first sector).
 pub struct Seccfg {
     sector: Vec<u8>,
     size: usize,
+    mode: HashMode,
 }
 
 impl Seccfg {
     pub fn parse(sector: &[u8]) -> Result<Seccfg> {
+        Self::parse_with(sector, None)
+    }
+
+    fn parse_with(sector: &[u8], s: Option<&mut Session>) -> Result<Seccfg> {
         if sector.len() < 512 {
             bail!("seccfg sector too small");
         }
@@ -53,16 +63,30 @@ impl Seccfg {
         if size < OFF_CRITICAL + 4 + HASH_LEN || size > sector.len() {
             bail!("seccfg: record size {size} out of range");
         }
-        let s = Seccfg { sector: sector[..512].to_vec(), size };
-        // The record must hash to its own trailer, or we do not understand the layout and must not write.
-        if s.body_hash() != s.sector[size - HASH_LEN..size] {
+        let plain: [u8; 32] = Sha256::digest(&sector[..size - HASH_LEN]).into();
+        let trailer: [u8; 32] = sector[size - HASH_LEN..size].try_into().unwrap();
+        let mode = if trailer == plain {
+            HashMode::Plain
+        } else if let Some(sess) = s {
+            let candidates = [
+                HashMode::SejHw { legacy: false, xor_iv: false },
+                HashMode::SejHw { legacy: true, xor_iv: false },
+                HashMode::SejHw { legacy: true, xor_iv: true },
+            ];
+            let mut found = None;
+            for m in candidates {
+                if let HashMode::SejHw { legacy, xor_iv } = m
+                    && sej_v3_crypt(sess, &trailer, false, legacy, xor_iv)? == plain
+                {
+                    found = Some(m);
+                    break;
+                }
+            }
+            found.context("seccfg: hash mismatch (plain and SEJ hardware modes) — refusing to touch it")?
+        } else {
             bail!("seccfg: hash mismatch — record layout not understood, refusing to touch it");
-        }
-        Ok(s)
-    }
-
-    fn body_hash(&self) -> [u8; 32] {
-        Sha256::digest(&self.sector[..self.size - HASH_LEN]).into()
+        };
+        Ok(Seccfg { sector: sector[..512].to_vec(), size, mode })
     }
 
     pub fn lock_state(&self) -> u32 {
@@ -76,15 +100,26 @@ impl Seccfg {
     /// Returns the single 512-byte sector to write to unlock, or None if already unlocked.
     /// Only the lock-state fields and the trailing hash differ from the current sector.
     pub fn unlocked_sector(&self) -> Option<Vec<u8>> {
+        self.unlocked_sector_with(None).ok().flatten()
+    }
+
+    fn unlocked_sector_with(&self, s: Option<&mut Session>) -> Result<Option<Vec<u8>>> {
         if self.is_unlocked() {
-            return None;
+            return Ok(None);
         }
         let mut out = self.sector.clone();
         out[OFF_LOCK_STATE..OFF_LOCK_STATE + 4].copy_from_slice(&UNLOCK.to_le_bytes());
         out[OFF_CRITICAL..OFF_CRITICAL + 4].copy_from_slice(&0u32.to_le_bytes());
-        let h: [u8; 32] = Sha256::digest(&out[..self.size - HASH_LEN]).into();
-        out[self.size - HASH_LEN..self.size].copy_from_slice(&h);
-        Some(out)
+        let plain: [u8; 32] = Sha256::digest(&out[..self.size - HASH_LEN]).into();
+        let trailer = match self.mode {
+            HashMode::Plain => plain,
+            HashMode::SejHw { legacy, xor_iv } => {
+                let sess = s.context("SEJ hardware session required to sign unlocked seccfg")?;
+                sej_v3_crypt(sess, &plain, true, legacy, xor_iv)?
+            }
+        };
+        out[self.size - HASH_LEN..self.size].copy_from_slice(&trailer);
+        Ok(Some(out))
     }
 
     /// Bytes that must be identical between the current and the unlocked sector (everything but lock state and hash).
@@ -96,14 +131,19 @@ impl Seccfg {
 /// The fence, checked by both `run` and `Session::unlock_write`: `before` is a valid locked V4 record, `after` is
 /// exactly `Seccfg::unlocked_sector` of it, and no byte outside the lock-state fields and the hash differs.
 pub fn check_candidate(before: &[u8], after: &[u8]) -> Result<()> {
+    check_candidate_with(before, after, None)
+}
+
+pub(super) fn check_candidate_with(before: &[u8], after: &[u8], mut s: Option<&mut Session>) -> Result<()> {
     if before.len() != 512 || after.len() != 512 {
         bail!("unlock: candidate must be exactly one 512-byte sector");
     }
-    let cfg = Seccfg::parse(before)?;
+    let cfg = Seccfg::parse_with(before, s.as_deref_mut())?;
     if cfg.is_unlocked() {
         bail!("unlock: record is already unlocked");
     }
-    if cfg.unlocked_sector().as_deref() != Some(after) {
+    let expected = cfg.unlocked_sector_with(s.as_deref_mut())?.context("unlock: no candidate generated")?;
+    if after != expected.as_slice() {
         bail!("unlock: candidate is not the computed unlock record — refusing");
     }
     for r in cfg.frozen_ranges() {
@@ -111,10 +151,22 @@ pub fn check_candidate(before: &[u8], after: &[u8]) -> Result<()> {
             bail!("unlock: a byte outside the lock-state field would change — refusing");
         }
     }
-    if !Seccfg::parse(after)?.is_unlocked() {
+    if !Seccfg::parse_with(after, s)?.is_unlocked() {
         bail!("unlock: prepared sector does not read back as unlocked");
     }
     Ok(())
+}
+
+/// Checks whether `seccfg` is unlocked (loading `da_x.bin` if SEJ hardware decryption is needed).
+pub fn is_unlocked(ctx: &Ctx, s: &mut Session) -> Result<bool> {
+    let (start, _) = s.gpt.part("seccfg").map(|p| (p.start, p.count)).ok_or_else(|| anyhow::anyhow!(tr!("unlock-no-seccfg")))?;
+    let sector = s.read_vec(start, 1)?;
+    if let Ok(cfg) = Seccfg::parse(&sector) {
+        return Ok(cfg.is_unlocked());
+    }
+    let da_ext = std::fs::read(download::fetch(ctx, &pins::DA_EXT, &paths::get().downloads)?)?;
+    s.load_extension(&da_ext)?;
+    Ok(Seccfg::parse_with(&sector, Some(s))?.is_unlocked())
 }
 
 /// Reads seccfg, requires a verified backup holding this exact partition, confirms with the user, writes exactly one
@@ -125,14 +177,18 @@ pub fn run(ctx: &Ctx, s: &mut Session) -> Result<Vec<String>> {
         bail!(tr!("unlock-wrong-size", &crate::fmt::bytes(count * 512)));
     }
     let sector = s.read_vec(start, 1)?;
-    let cfg = Seccfg::parse(&sector)?;
+    // Load da_x.bin lazily so SEJ hardware registers are reachable if the seccfg hash is SEJ-encrypted.
+    let da_ext = std::fs::read(download::fetch(ctx, &pins::DA_EXT, &paths::get().downloads)?)?;
+    s.load_extension(&da_ext)?;
+
+    let cfg = Seccfg::parse_with(&sector, Some(s))?;
     if cfg.is_unlocked() {
         return Ok(vec![tr!("unlock-already").into()]);
     }
-    let Some(new_sector) = cfg.unlocked_sector() else {
+    let Some(new_sector) = cfg.unlocked_sector_with(Some(s))? else {
         return Ok(vec![tr!("unlock-already").into()]);
     };
-    check_candidate(&sector, &new_sector)?;
+    check_candidate_with(&sector, &new_sector, Some(s))?;
 
     // The original record must be safe on the PC first: a complete backup of this device (GPT + CID) whose
     // seccfg.img is intact and identical to the whole partition on the device right now.
@@ -156,11 +212,133 @@ pub fn run(ctx: &Ctx, s: &mut Session) -> Result<Vec<String>> {
     s.unlock_write(&sector, &new_sector)?;
     // Whole partition: sector 0 must be the new record, every other byte exactly what was there before.
     let after = read_all(ctx, s, label, start, count)?;
-    if after[..512] != new_sector[..] || after[512..] != before[512..] || !Seccfg::parse(&after[..512])?.is_unlocked() {
+    if after[..512] != new_sector[..] || after[512..] != before[512..] || !Seccfg::parse_with(&after[..512], Some(s))?.is_unlocked() {
         bail!(tr!("unlock-readback-failed"));
     }
     ctx.ok(tr!("unlock-done"));
     Ok(vec![tr!("unlock-done").into()])
+}
+
+/// Runs the MediaTek SEJ (HACC) hardware AES-128-CBC engine on a 32-byte seccfg hash via `da_x.bin` register I/O.
+fn sej_v3_crypt(s: &mut Session, data: &[u8; 32], encrypt: bool, legacy: bool, xor_iv: bool) -> Result<[u8; 32]> {
+    const HACC_ACON: u32 = pins::SEJ_BASE + 0x0004;
+    const HACC_ACON2: u32 = pins::SEJ_BASE + 0x0008;
+    const HACC_ACONK: u32 = pins::SEJ_BASE + 0x000C;
+    const HACC_ASRC0: u32 = pins::SEJ_BASE + 0x0010;
+    const HACC_AKEY0: u32 = pins::SEJ_BASE + 0x0020;
+    const HACC_ACFG0: u32 = pins::SEJ_BASE + 0x0040;
+    const HACC_AOUT0: u32 = pins::SEJ_BASE + 0x0050;
+    const HACC_SECINIT0_NEW: u32 = pins::SEJ_BASE + 0x00BC;
+
+    const HACC_AES_ENC: u32 = 0x0000_0001;
+    const HACC_AES_CBC: u32 = 0x0000_0002;
+    const HACC_AES_START: u32 = 0x0000_0001;
+    const HACC_AES_CLR: u32 = 0x0000_0002;
+    const HACC_AES_RDY: u32 = 0x0000_8000;
+    const HACC_AES_BK2C: u32 = 0x0000_0010;
+    const HACC_AES_R2K: u32 = 0x0000_0100;
+
+    const G_CFG_RANDOM_PATTERN: [u32; 12] = [
+        0x2D44_BB70,
+        0xA744_D227,
+        0xD0A9_864B,
+        0x83FF_C244,
+        0x7EC8_266B,
+        0x43E8_0FB2,
+        0x01A6_348A,
+        0x2067_F9A0,
+        0x5453_6405,
+        0xD546_A6B1,
+        0x1CC3_EC3A,
+        0xDE37_7A83,
+    ];
+    const G_HACC_CFG_1: [u32; 4] = [0x9ED4_0400, 0x00E8_84A1, 0xE3F0_83BD, 0x2F4E_6D8A];
+
+    let mut buf = *data;
+    if encrypt && xor_iv {
+        for (i, &k) in G_HACC_CFG_1.iter().enumerate() {
+            let v = u32le(&buf, i * 4) ^ k;
+            buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    let acon = HACC_AES_CBC | if encrypt { HACC_AES_ENC } else { 0 };
+    for i in 0..8 {
+        s.write_reg32(HACC_AKEY0 + i * 4, 0)?;
+    }
+    s.write_reg32(HACC_ACON, HACC_AES_CBC)?;
+    s.write_reg32(HACC_ACONK, HACC_AES_BK2C | HACC_AES_R2K)?;
+    s.write_reg32(HACC_ACON2, HACC_AES_CLR)?;
+    for (i, &v) in G_HACC_CFG_1.iter().enumerate() {
+        s.write_reg32(HACC_ACFG0 + i as u32 * 4, v)?;
+    }
+    if legacy {
+        let v = s.read_reg32(HACC_SECINIT0_NEW)?;
+        s.write_reg32(HACC_SECINIT0_NEW, v | 2)?;
+        let v = s.read_reg32(HACC_ACON2)?;
+        s.write_reg32(HACC_ACON2, v | 0x4000_0000)?;
+        for _ in 0..20 {
+            if s.read_reg32(HACC_ACON2)? > 0x8000_0000 {
+                break;
+            }
+        }
+        let v = s.read_reg32(HACC_SECINIT0_NEW)?;
+        s.write_reg32(HACC_SECINIT0_NEW, v & 0xFFFF_FFFE)?;
+        s.write_reg32(HACC_ACONK, HACC_AES_BK2C)?;
+        s.write_reg32(HACC_ACON, acon)?;
+    } else {
+        s.write_reg32(HACC_SECINIT0_NEW, 1)?;
+        for r in 0..3 {
+            for i in 0..4 {
+                s.write_reg32(HACC_ASRC0 + i as u32 * 4, G_CFG_RANDOM_PATTERN[r * 4 + i])?;
+            }
+            s.write_reg32(HACC_ACON2, HACC_AES_START)?;
+            for _ in 0..20 {
+                if s.read_reg32(HACC_ACON2)? & HACC_AES_RDY != 0 {
+                    break;
+                }
+            }
+        }
+        s.write_reg32(HACC_ACON2, HACC_AES_CLR)?;
+        for (i, &v) in G_HACC_CFG_1.iter().enumerate() {
+            s.write_reg32(HACC_ACFG0 + i as u32 * 4, v)?;
+        }
+        s.write_reg32(HACC_ACON, acon)?;
+        s.write_reg32(HACC_ACONK, 0)?;
+    }
+
+    if legacy {
+        let v = s.read_reg32(HACC_ACONK)?;
+        s.write_reg32(HACC_ACONK, v & 0xFFFF_FEFF)?;
+    }
+    let mut out = [0u8; 32];
+    for blk in 0..2 {
+        for i in 0..4 {
+            s.write_reg32(HACC_ASRC0 + i as u32 * 4, u32le(&buf, blk * 16 + i * 4))?;
+        }
+        s.write_reg32(HACC_ACON2, HACC_AES_START)?;
+        for _ in 0..20 {
+            if s.read_reg32(HACC_ACON2)? & HACC_AES_RDY != 0 {
+                break;
+            }
+        }
+        for i in 0..4 {
+            let v = s.read_reg32(HACC_AOUT0 + i as u32 * 4)?;
+            out[blk * 16 + i * 4..blk * 16 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    s.write_reg32(HACC_ACON2, HACC_AES_CLR)?;
+    for i in 0..8 {
+        s.write_reg32(HACC_AKEY0 + i * 4, 0)?;
+    }
+    if !encrypt && xor_iv {
+        for (i, &k) in G_HACC_CFG_1.iter().enumerate() {
+            let v = u32le(&out, i * 4) ^ k;
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    Ok(out)
 }
 
 /// Reads the whole partition (8 MiB) into memory; not cancellable, it is part of the write's verification.

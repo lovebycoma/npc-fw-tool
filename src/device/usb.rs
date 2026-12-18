@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use nusb::MaybeFuture;
-use nusb::transfer::{Buffer, Bulk, ControlOut, ControlType, In, Out, Recipient};
+use nusb::transfer::{Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient};
 use std::time::Duration;
 
 pub const MTK_VID: u16 = 0x0e8d;
@@ -313,6 +313,42 @@ impl Usb {
         };
         iface.control_out(req, self.timeout).wait().context("set control line state")?;
         Ok(())
+    }
+
+    fn ctrl_iface(&self, recipient: Recipient, index: u16) -> &nusb::Interface {
+        if recipient == Recipient::Interface
+            && let Some((comm, cn)) = &self.comm
+            && *cn as u16 == index
+        {
+            return comm;
+        }
+        &self.iface
+    }
+
+    pub fn ctrl_in(
+        &self,
+        control_type: ControlType,
+        recipient: Recipient,
+        request: u8,
+        value: u16,
+        index: u16,
+        length: u16,
+    ) -> Result<Vec<u8>> {
+        let req = ControlIn { control_type, recipient, request, value, index, length };
+        self.ctrl_iface(recipient, index).control_in(req, self.timeout).wait().map_err(|e| anyhow!("usb ctrl_in: {e}"))
+    }
+
+    pub fn ctrl_out(
+        &self,
+        control_type: ControlType,
+        recipient: Recipient,
+        request: u8,
+        value: u16,
+        index: u16,
+        data: &[u8],
+    ) -> Result<()> {
+        let req = ControlOut { control_type, recipient, request, value, index, data };
+        self.ctrl_iface(recipient, index).control_out(req, self.timeout).wait().map_err(|e| anyhow!("usb ctrl_out: {e}"))
     }
 }
 
