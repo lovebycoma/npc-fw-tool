@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Toss Front 1.5 - after boot_completed, every boot (background).
+# Naver Pay Connect - after boot_completed, every boot (background).
 # 1) Install the Magisk app once (never again after the user removes it).
 #    Apps chosen at build time (/data/adb/npc/apps/app-<id>.apk + .conf) are installed once too; root=1 pre-grants root.
 # 2) Root hiding: while DenyList enforcement is on, add every user app without root access to the DenyList.

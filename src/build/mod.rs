@@ -65,7 +65,15 @@ impl Variant {
 }
 
 /// Bump when the build method changes (so old results aren't reused).
-pub const RECIPE: &str = "1";
+/// 2: vbmeta keeps every stock descriptor and replaces only boot's.
+pub const RECIPE: &str = "2";
+
+/// RECIPE plus a hash of the boot scripts embedded in the binary, so editing them without a
+/// RECIPE bump still invalidates cached builds.
+fn recipe() -> String {
+    let h = magisk::embedded_sha256();
+    format!("{RECIPE}-{}", &h[..12])
+}
 const KEEP: [&str; 3] = ["system", "vendor", "odm"];
 const GROUP: &str = "rockchip_dynamic_partitions";
 const MIB: u64 = 1 << 20;
@@ -115,7 +123,7 @@ pub fn all_builds() -> Vec<Build> {
 pub fn cached(bk: &Backup, variant: Option<Variant>, addons: Option<&str>) -> Option<Build> {
     let super_sha = bk.sums.get("super.img")?;
     all_builds().into_iter().rev().find(|b| {
-        b.m.get("recipe").map(String::as_str) == Some(RECIPE)
+        b.m.get("recipe").is_some_and(|r| *r == recipe())
             && b.m.get("gsi_sha256").map(String::as_str) == Some(GSI.sha256)
             && variant.is_none_or(|v| v == b.variant())
             && (b.variant() == Variant::Vanilla || addons.is_none_or(|s| b.m.get("addons_sha256").map(String::as_str) == Some(s)))
@@ -322,18 +330,7 @@ pub fn build(ctx: &Ctx, bk: &Backup, variant: Variant, gsi_file: &Path, addons: 
     ctx.head(tr!("build-check-backup"));
     let boot_name = bk.slot("boot");
     let vbmeta_name = bk.slot("vbmeta");
-    let dtbo_name = bk.slot("dtbo");
-    bk.verify(
-        ctx,
-        &[
-            "super.img",
-            &format!("{boot_name}.img"),
-            &format!("{vbmeta_name}.img"),
-            &format!("{dtbo_name}.img"),
-            "EFI_part.img",
-            "gpt_tail.img",
-        ],
-    )?;
+    bk.verify(ctx, &["super.img", &format!("{boot_name}.img"), &format!("{vbmeta_name}.img"), "EFI_part.img", "gpt_tail.img"])?;
     let stock_super = bk.file("super.img");
     if !bk.stock() {
         bail!(tr!("build-not-stock"));
@@ -403,9 +400,18 @@ pub fn build(ctx: &Ctx, bk: &Backup, variant: Variant, gsi_file: &Path, addons: 
     let vendor_fstab = {
         let f = std::fs::OpenOptions::new().read(true).write(true).open(&ven)?;
         let mut vfs = ext4::Ext4::open(f)?;
-        let name = vfs.list_path("/etc")?.into_iter().find(|n| n.starts_with("fstab.")).with_context(|| tr!("build-no-fstab"))?;
+        // The mount fstab is the one that mounts /data; MTK vendors also ship e.g. fstab.enableswap, which sorts first.
+        let mut found = None;
+        for n in vfs.list_path("/etc")?.into_iter().filter(|n| n.starts_with("fstab.")) {
+            let data = vfs.read_file(&format!("/etc/{n}"))?;
+            let mounts_data = String::from_utf8_lossy(&data).lines().any(|l| l.split_whitespace().nth(1) == Some("/data"));
+            if mounts_data {
+                found = Some((n, data));
+                break;
+            }
+        }
+        let (name, stock_fstab) = found.with_context(|| tr!("build-no-fstab"))?;
         let path = format!("/etc/{name}");
-        let stock_fstab = vfs.read_file(&path)?;
         let (new, notes) = fstab::patch(&String::from_utf8_lossy(&stock_fstab), &KEEP)?;
         for n in &notes {
             ctx.detail(n);
@@ -474,12 +480,27 @@ pub fn build(ctx: &Ctx, bk: &Backup, variant: Variant, gsi_file: &Path, addons: 
     if created {
         ctx.info(tr!("build-key-created", &p.rel(&key_path)));
     }
+    // Carry every stock descriptor over unchanged (lk, tee, modem, chained vbmeta_* …: the MTK bootloader may look
+    // any of them up) and replace only boot's, hash or chain, with a hash of the new boot.img. This is the
+    // "device's own vbmeta, flags changed" approach that is known to boot, plus the one partition we rebuilt.
     let stock_vb = avb::parse(&std::fs::read(bk.file(&format!("{vbmeta_name}.img")))?)?;
-    let dtbo_size =
-        stock_vb.hashes.iter().find(|h| h.partition == "dtbo").context("stock vbmeta has no dtbo hash descriptor")?.image_size as usize;
-    let dtbo = std::fs::read(bk.file(&format!("{dtbo_name}.img")))?;
-    let descs = [avb::HashDesc::new("boot", &boot_bytes), avb::HashDesc::new("dtbo", dtbo.get(..dtbo_size).context("dtbo too small")?)];
-    let mut vb = avb::make_vbmeta(&key, &descs, avb::FLAG_HASHTREE_DISABLED, 4096)?;
+    let mut descs: Vec<Vec<u8>> = Vec::with_capacity(stock_vb.descriptors.len() + 1);
+    let new_boot = avb::HashDesc::new("boot", &boot_bytes).encode();
+    let mut boot_done = false;
+    for d in &stock_vb.descriptors {
+        if d.partition.as_deref() == Some("boot") {
+            if !boot_done {
+                descs.push(new_boot.clone());
+                boot_done = true;
+            }
+        } else {
+            descs.push(d.raw.clone());
+        }
+    }
+    if !boot_done {
+        descs.push(new_boot);
+    }
+    let mut vb = avb::make_vbmeta_raw(&key, &descs, stock_vb.flags | avb::FLAG_HASHTREE_DISABLED, stock_vb.rollback_index, 4096)?;
     avb::verify(&vb, &key)?;
     let (_, vb_sectors) = bk.part(&vbmeta_name)?;
     vb.resize((vb_sectors * 512) as usize, 0);
@@ -554,7 +575,7 @@ pub fn build(ctx: &Ctx, bk: &Backup, variant: Variant, gsi_file: &Path, addons: 
     let userdata = parts.iter().find(|p| p.name == "userdata").context("no userdata")?;
     let mut m: Vec<(&str, String)> = vec![
         ("target", "lineageos".into()),
-        ("recipe", RECIPE.into()),
+        ("recipe", recipe()),
         ("desc", GSI_DESC.into()),
         ("lineage", GSI_VERSION.into()),
         ("variant", variant.id().into()),

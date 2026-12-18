@@ -8,7 +8,7 @@
 //! **Unverified on hardware.** The field offsets and the unlock value below are the public MediaTek V4 layout; the
 //! first real run must confirm that the parsed record round-trips and that the device reports `unlocked` afterwards.
 
-use super::{Region, Session};
+use super::Session;
 use crate::pins;
 use crate::tr;
 use crate::ui::Ctx;
@@ -93,7 +93,32 @@ impl Seccfg {
     }
 }
 
-/// Reads seccfg, confirms with the user, writes exactly one sector, and reads the whole partition back.
+/// The fence, checked by both `run` and `Session::unlock_write`: `before` is a valid locked V4 record, `after` is
+/// exactly `Seccfg::unlocked_sector` of it, and no byte outside the lock-state fields and the hash differs.
+pub fn check_candidate(before: &[u8], after: &[u8]) -> Result<()> {
+    if before.len() != 512 || after.len() != 512 {
+        bail!("unlock: candidate must be exactly one 512-byte sector");
+    }
+    let cfg = Seccfg::parse(before)?;
+    if cfg.is_unlocked() {
+        bail!("unlock: record is already unlocked");
+    }
+    if cfg.unlocked_sector().as_deref() != Some(after) {
+        bail!("unlock: candidate is not the computed unlock record — refusing");
+    }
+    for r in cfg.frozen_ranges() {
+        if after[r.clone()] != before[r.clone()] {
+            bail!("unlock: a byte outside the lock-state field would change — refusing");
+        }
+    }
+    if !Seccfg::parse(after)?.is_unlocked() {
+        bail!("unlock: prepared sector does not read back as unlocked");
+    }
+    Ok(())
+}
+
+/// Reads seccfg, requires a verified backup holding this exact partition, confirms with the user, writes exactly one
+/// sector through the session fence, and compares the whole partition afterwards.
 pub fn run(ctx: &Ctx, s: &mut Session) -> Result<Vec<String>> {
     let (start, count) = s.gpt.part("seccfg").map(|p| (p.start, p.count)).ok_or_else(|| anyhow::anyhow!(tr!("unlock-no-seccfg")))?;
     if count * 512 != pins::SECCFG_SIZE {
@@ -107,16 +132,18 @@ pub fn run(ctx: &Ctx, s: &mut Session) -> Result<Vec<String>> {
     let Some(new_sector) = cfg.unlocked_sector() else {
         return Ok(vec![tr!("unlock-already").into()]);
     };
+    check_candidate(&sector, &new_sector)?;
 
-    // Fence: exactly one candidate write, every byte outside the lock-state field unchanged.
-    for r in cfg.frozen_ranges() {
-        if new_sector[r.clone()] != sector[r.clone()] {
-            bail!("unlock: a byte outside the lock-state field would change — refusing");
-        }
-    }
-    let reparsed = Seccfg::parse(&new_sector)?;
-    if !reparsed.is_unlocked() {
-        bail!("unlock: prepared sector does not read back as unlocked");
+    // The original record must be safe on the PC first: a complete backup of this device (GPT + CID) whose
+    // seccfg.img is intact and identical to the whole partition on the device right now.
+    let bk = super::backups_for(s).0.ok_or_else(|| anyhow::anyhow!(tr!("unlock-need-backup")))?;
+    s.owns(&bk)?;
+    bk.verify(ctx, &["seccfg.img"])?;
+    let saved = std::fs::read(bk.file("seccfg.img"))?;
+    let label = tr!("unlock-verify");
+    let before = read_all(ctx, s, label, start, count)?;
+    if saved != before {
+        bail!(tr!("unlock-backup-differs", &bk.name));
     }
 
     ctx.warn(tr!("unlock-explain"));
@@ -125,26 +152,79 @@ pub fn run(ctx: &Ctx, s: &mut Session) -> Result<Vec<String>> {
         return Err(crate::ui::Cancelled.into());
     }
 
-    // Write exactly the one sector, then read back the entire 8 MiB partition and re-verify the record.
     ctx.head(tr!("unlock-writing"));
-    s.da().write(Region::User, start, &new_sector)?;
-    let back = s.read_vec(start, 1)?;
-    if back != new_sector {
+    s.unlock_write(&sector, &new_sector)?;
+    // Whole partition: sector 0 must be the new record, every other byte exactly what was there before.
+    let after = read_all(ctx, s, label, start, count)?;
+    if after[..512] != new_sector[..] || after[512..] != before[512..] || !Seccfg::parse(&after[..512])?.is_unlocked() {
         bail!(tr!("unlock-readback-failed"));
     }
-    let after = Seccfg::parse(&back)?;
-    if !after.is_unlocked() {
-        bail!(tr!("unlock-readback-failed"));
-    }
-    // Read the rest of the partition back so a silent DA truncation cannot hide a bad write.
-    let mut seen = 0u64;
-    let label = tr!("unlock-verify");
-    s.da().read(Region::User, start, count, &mut |b| {
-        seen += b.len() as u64;
-        ctx.progress(label, seen, count * 512);
-        Ok(())
-    })?;
-    ctx.progress_clear();
     ctx.ok(tr!("unlock-done"));
     Ok(vec![tr!("unlock-done").into()])
+}
+
+/// Reads the whole partition (8 MiB) into memory; not cancellable, it is part of the write's verification.
+fn read_all(ctx: &Ctx, s: &mut Session, label: &str, start: u64, count: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity((count * 512) as usize);
+    let total = count * 512;
+    // Small reads so progress shows; each is a complete DA command.
+    let step = 2048;
+    let mut off = 0;
+    while off < count {
+        let n = step.min(count - off);
+        out.extend_from_slice(&s.read_vec(start + off, n)?);
+        off += n;
+        ctx.progress(label, off * 512, total);
+    }
+    ctx.progress_clear();
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A locked V4 record with a valid trailing hash.
+    fn locked() -> Vec<u8> {
+        let size = 60usize;
+        let mut b = vec![0u8; 512];
+        b[OFF_MAGIC..4].copy_from_slice(&MAGIC.to_le_bytes());
+        b[OFF_VERSION..8].copy_from_slice(&VERSION.to_le_bytes());
+        b[OFF_SIZE..12].copy_from_slice(&(size as u32).to_le_bytes());
+        b[OFF_LOCK_STATE..16].copy_from_slice(&1u32.to_le_bytes());
+        b[OFF_CRITICAL..20].copy_from_slice(&1u32.to_le_bytes());
+        b[20..24].copy_from_slice(&0x4545_4545u32.to_le_bytes());
+        b[100] = 0x5a; // beyond the record: must never change
+        let h: [u8; 32] = Sha256::digest(&b[..size - HASH_LEN]).into();
+        b[size - HASH_LEN..size].copy_from_slice(&h);
+        b
+    }
+
+    #[test]
+    fn candidate_accepted() {
+        let before = locked();
+        let after = Seccfg::parse(&before).unwrap().unlocked_sector().unwrap();
+        check_candidate(&before, &after).unwrap();
+        assert!(Seccfg::parse(&after).unwrap().is_unlocked());
+    }
+
+    #[test]
+    fn candidate_rejects_any_other_change() {
+        let before = locked();
+        let good = Seccfg::parse(&before).unwrap().unlocked_sector().unwrap();
+        for i in [0, 8, 20, 100, 511] {
+            let mut bad = good.clone();
+            bad[i] ^= 1;
+            assert!(check_candidate(&before, &bad).is_err(), "byte {i}");
+        }
+        assert!(check_candidate(&before, &good[..511]).is_err());
+        assert!(check_candidate(&good, &good).is_err(), "already unlocked");
+    }
+
+    #[test]
+    fn parse_rejects_bad_hash() {
+        let mut b = locked();
+        b[OFF_LOCK_STATE] = 3;
+        assert!(Seccfg::parse(&b).is_err());
+    }
 }

@@ -13,6 +13,7 @@ use std::path::Path;
 pub const FLAG_HASHTREE_DISABLED: u32 = 1;
 const ALG_SHA256_RSA4096: u32 = 2;
 const TAG_HASH: u64 = 2;
+const TAG_CHAIN: u64 = 4;
 const RELEASE: &str = "avbtool 1.4.0";
 
 fn be64(b: &[u8], o: usize) -> u64 {
@@ -46,7 +47,7 @@ impl HashDesc {
         HashDesc { partition: partition.into(), image_size: image.len() as u64, salt, digest }
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let payload = self.partition.len() + self.salt.len() + self.digest.len();
         let nbf = round(116 + payload, 8);
         let mut b = Vec::with_capacity(16 + nbf);
@@ -68,12 +69,23 @@ impl HashDesc {
     }
 }
 
+/// One descriptor as stored (tag + size header included), with the partition it names for hash/chain descriptors.
+#[derive(Clone, Debug)]
+pub struct Descriptor {
+    pub tag: u64,
+    pub partition: Option<String>,
+    pub raw: Vec<u8>,
+}
+
 /// Parsed vbmeta summary.
 #[derive(Debug)]
 pub struct Vbmeta {
     pub flags: u32,
     pub algorithm: u32,
+    pub rollback_index: u64,
     pub hashes: Vec<HashDesc>,
+    /// Every descriptor in order, unparsed, so a rebuilt vbmeta can carry the stock ones over unchanged.
+    pub descriptors: Vec<Descriptor>,
     pub release: String,
 }
 
@@ -86,10 +98,18 @@ pub fn parse(data: &[u8]) -> Result<Vbmeta> {
     let (doff, dsize) = (be64(data, 96) as usize, be64(data, 104) as usize);
     let desc = aux.get(doff..doff + dsize).context("vbmeta descriptors out of range")?;
     let mut hashes = Vec::new();
+    let mut descriptors = Vec::new();
     let mut o = 0;
     while o + 16 <= desc.len() {
         let (tag, nbf) = (be64(desc, o), be64(desc, o + 8) as usize);
-        let d = desc.get(o..o + 16 + nbf).context("descriptor truncated")?;
+        let d = desc.get(o..o.checked_add(16 + nbf).context("descriptor size overflow")?).context("descriptor truncated")?;
+        let partition = match tag {
+            TAG_HASH if d.len() >= 132 => d.get(132..132 + be32(d, 56) as usize),
+            TAG_CHAIN if d.len() >= 92 => d.get(92..92 + be32(d, 20) as usize),
+            _ => None,
+        }
+        .map(|n| String::from_utf8_lossy(n).into_owned());
+        descriptors.push(Descriptor { tag, partition, raw: d.to_vec() });
         if tag == TAG_HASH && d.len() >= 132 {
             let (nl, sl, dl) = (be32(d, 56) as usize, be32(d, 60) as usize, be32(d, 64) as usize);
             let p = d.get(132..132 + nl + sl + dl).context("hash descriptor truncated")?;
@@ -103,7 +123,7 @@ pub fn parse(data: &[u8]) -> Result<Vbmeta> {
         o += 16 + nbf;
     }
     let release = String::from_utf8_lossy(data[128..176].split(|&c| c == 0).next().unwrap_or(&[])).into_owned();
-    Ok(Vbmeta { flags: be32(data, 120), algorithm: be32(data, 28), hashes, release })
+    Ok(Vbmeta { flags: be32(data, 120), algorithm: be32(data, 28), rollback_index: be64(data, 112), hashes, descriptors, release })
 }
 
 /// AVB public key format: num_bits, n0inv, n, rr (all big-endian).
@@ -135,10 +155,16 @@ fn encode_public_key(key: &RsaPrivateKey) -> Vec<u8> {
 
 /// Signed vbmeta image, zero-padded to a multiple of `padding`.
 pub fn make_vbmeta(key: &RsaPrivateKey, descs: &[HashDesc], flags: u32, padding: usize) -> Result<Vec<u8>> {
+    let raw: Vec<Vec<u8>> = descs.iter().map(HashDesc::encode).collect();
+    make_vbmeta_raw(key, &raw, flags, 0, padding)
+}
+
+/// Signed vbmeta from already-encoded descriptors (e.g. stock ones carried over).
+pub fn make_vbmeta_raw(key: &RsaPrivateKey, descs: &[Vec<u8>], flags: u32, rollback_index: u64, padding: usize) -> Result<Vec<u8>> {
     if key.size() != 512 {
         bail!("AVB key must be RSA-4096");
     }
-    let descriptors: Vec<u8> = descs.iter().flat_map(|d| d.encode()).collect();
+    let descriptors: Vec<u8> = descs.concat();
     let pk = encode_public_key(key);
     let mut aux = descriptors.clone();
     aux.extend(&pk);
@@ -163,7 +189,7 @@ pub fn make_vbmeta(key: &RsaPrivateKey, descs: &[HashDesc], flags: u32, padding:
         0,                                     // public_key_metadata_size
         0,                                     // descriptors_offset
         descriptors.len() as u64,              // descriptors_size
-        0,                                     // rollback_index
+        rollback_index,                        // rollback_index
     ] {
         h.extend(v.to_be_bytes());
     }
@@ -217,4 +243,33 @@ pub fn load_or_create_key(path: &Path) -> Result<(RsaPrivateKey, bool)> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok((key, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stock-like chain descriptor survives a rebuild byte for byte, and boot's is replaced.
+    #[test]
+    fn carries_stock_descriptors() {
+        let key = RsaPrivateKey::new(&mut rand_core::OsRng, 4096).unwrap();
+        let mut chain = vec![0u8; 16 + 76 + 16];
+        chain[..8].copy_from_slice(&TAG_CHAIN.to_be_bytes());
+        chain[8..16].copy_from_slice(&(76u64 + 16).to_be_bytes());
+        chain[20..24].copy_from_slice(&13u32.to_be_bytes());
+        chain[92..105].copy_from_slice(b"vbmeta_system");
+        let old_boot = HashDesc::new("boot", b"old").encode();
+        let stock = make_vbmeta_raw(&key, &[old_boot, chain.clone()], 0, 7, 4096).unwrap();
+        let p = parse(&stock).unwrap();
+        assert_eq!(p.rollback_index, 7);
+        assert_eq!(p.descriptors.iter().map(|d| d.partition.clone().unwrap()).collect::<Vec<_>>(), ["boot", "vbmeta_system"]);
+        assert_eq!(p.descriptors[1].raw, chain);
+        let new_boot = HashDesc::new("boot", b"new");
+        let out = make_vbmeta_raw(&key, &[new_boot.encode(), p.descriptors[1].raw.clone()], FLAG_HASHTREE_DISABLED, 7, 4096).unwrap();
+        verify(&out, &key).unwrap();
+        let q = parse(&out).unwrap();
+        assert_eq!(q.flags, FLAG_HASHTREE_DISABLED);
+        assert_eq!(q.hashes, vec![new_boot]);
+        assert_eq!(q.descriptors[1].raw, chain);
+    }
 }

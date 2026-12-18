@@ -123,10 +123,20 @@ pub fn send_da(usb: &mut Usb, addr: u32, data: &[u8], sig_len: u32) -> Result<()
     usb.set_timeout(Duration::from_secs(60));
     usb.write(data)?;
     usb.set_timeout(Duration::from_secs(10));
-    // Device returns a 16-bit checksum then a status word.
-    let _checksum = usb.read_exact(2)?;
+    // Device returns a 16-bit checksum (big-endian) then a status word; a corrupted upload must not be jumped to.
+    let got = usb.read_exact(2)?;
+    let got = u16::from_be_bytes([got[0], got[1]]);
     expect_ok(usb, "send_da end")?;
+    let want = xor16(data);
+    if got != want {
+        bail!("send_da checksum {got:#06x}, expected {want:#06x}");
+    }
     Ok(())
+}
+
+/// BootROM upload checksum: XOR of the data as little-endian 16-bit words (an odd last byte counts as the low byte).
+fn xor16(data: &[u8]) -> u16 {
+    data.chunks(2).fold(0u16, |acc, c| acc ^ u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)]))
 }
 
 /// Jumps to code previously sent to `addr`.
@@ -158,4 +168,14 @@ pub fn init(usb: &mut Usb) -> Result<u16> {
     }
     disable_watchdog(usb)?;
     Ok(hw)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn xor16_words_little_endian() {
+        assert_eq!(super::xor16(&[0x01, 0x02, 0x10, 0x20]), 0x2211);
+        assert_eq!(super::xor16(&[0x01, 0x02, 0x03]), 0x0202);
+        assert_eq!(super::xor16(&[]), 0);
+    }
 }

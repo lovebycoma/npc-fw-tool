@@ -68,10 +68,11 @@ must be read from the device during the first connect/backup run, and anything w
 - Everything (backup, unlock, install) goes through BROM + DA. **fastboot is deliberately not implemented**: with DA we can read and
   write whole partitions and verify every write by reading it back, which is what the restore path needs; fastbootd's resize/flash
   cannot create the extra logical partition the Magisk build wants.
-- **Bootloader is locked** on a stock device and must be unlocked by rewriting one 512-byte record in `seccfg` (8 MiB partition, only its
-  first sector is ever written). The unlock step is the single most dangerous write in the tool, so it is fenced (see Principles).
+- **Bootloader is locked** on a stock device and must be unlocked by rewriting one 512-byte record in `seccfg` (8 MiB partition; the unlock writes only
+  its first sector, and only a "full" restore writes the backup's whole partition back, which re-locks). The unlock step is the single most dangerous write in the tool, so it is fenced (see Principles).
 - AVB: the prior art only disabled verification by flashing the device's own `vbmeta_a` with the fastboot disable flags. We instead
-  build and sign `vbmeta` with a local key (flags = dm-verity disabled), the same as the Toss Front tool, because we already implement AVB.
+  rebuild `vbmeta` signed with a local key: every stock descriptor (lk, tee, modem, chained `vbmeta_*` …) is carried over byte for byte,
+  only boot's is replaced by a hash of the new boot.img, and the hashtree-disabled flag is set.
 - **Android 17 is unproven on this device.** Nothing newer than Android 15 (LineageOS 22.2) has ever booted.
   We target Android 17 anyway, and the build step refuses to continue unless the GSI carries the stock vendor's SELinux mapping
   (`mapping/<ver>.cil`) and the matching VNDK apex — the exact check that proved Android 17 impossible on the Toss Front. If the stock
@@ -100,10 +101,14 @@ must be read from the device during the first connect/backup run, and anything w
 - No Python. Works on Linux and Windows without external executables (no `fastboot`, no `adb`, no mtkclient).
 - Every download is SHA-256 verified. Every device write is read back and SHA-256 compared (`Session::write_verify`).
 - Before writing to the device, always `ctx.confirm_word(…, "FLASH"/"RESTORE"/"UNLOCK")`. Backups from another device are rejected by
-  GPT disk GUID, layout and eMMC CID (`same_family`).
-- **Unlock is fenced**: the seccfg write is prepared as exactly one candidate (region, sector, 512 bytes, byte content), the session
-  refuses any write that differs from it and allows only one, the record is re-parsed before and after, every byte outside the lock-state
-  field must be unchanged, and the whole 8 MiB partition is read back afterwards. Fail-closed: a mismatch raises instead of writing.
+  GPT disk GUID, layout and eMMC CID (`Session::owns`; listing uses the lenient `may_own`). A blank CID is refused.
+- **Unlock is fenced**: raw DA writes are not reachable outside `Session`. `write_verify` refuses any range touching seccfg; only
+  `Session::unlock_write` (first sector, once per session, candidate must pass `unlock::check_candidate`, device must still hold the
+  original) and `Session::restore_seccfg` (whole partition, full restore) write it. Unlock requires a complete backup of this device
+  whose `seccfg.img` equals the partition on the device, and compares the whole 8 MiB before/after: only sector 0 may change.
+  Fail-closed: a mismatch raises instead of writing.
+- **A cut-short DA command poisons the session** (`Da::poisoned`): the stream may hold unread frames, so every later command is refused
+  and `Device::with` drops the session. Read-backs that verify a write are never cancellable.
 - The backup format (`EFI_part.img`, `<partition>.img`, `boot1.img`, `boot2.img`, `gpt_tail.img`, `SHA256SUMS`, `partitions.tsv`,
   `info.txt`) follows the Toss Front tool, plus the eMMC boot regions and CID this device needs.
 - When the build method changes, bump `build::RECIPE` (so cached results are not reused).
@@ -130,7 +135,8 @@ must be read from the device during the first connect/backup run, and anything w
 cargo test --release
 ```
 
-Protocol framing, GPT/liblp/AVB/boot.img round-trips and the i18n file are testable without a device; the device layer is not.
+Tested without a device: the unlock fence, the BROM checksum, AVB (stock descriptors carried over), build helpers and the i18n file.
+GPT/liblp/boot.img still have no round-trip tests (TODO.md). The device protocol itself is not testable here.
 Check the screen with tmux (keys: digit = pick menu item, Enter = next step, 0 = back/cancel/quit):
 `tmux new -d -s t -x 112 -y 34 target/release/npc-lineageos; tmux send-keys -t t 4; tmux capture-pane -t t -p`.
 ko.ftl must be one line = one key (newlines as `\n`). The `i18n_keys` test checks format, missing keys and unused keys.

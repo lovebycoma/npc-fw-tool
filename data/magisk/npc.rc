@@ -1,4 +1,4 @@
-# Toss Front 1.5 Magisk auto-setup.
+# Naver Pay Connect Magisk auto-setup.
 # magiskinit appends overlay.d rc files to the end of init.rc (before Magisk's own rc) and expands ${MAGISKTMP}.
 # post-fs-data: prepare /data/adb/magisk and settings before 'magisk --post-fs-data'.
 on post-fs-data

@@ -1,4 +1,4 @@
-//! Toss Front 1.5 (PLF02WH) LineageOS installer (TUI).
+//! Naver Pay Connect (Npay_connect, MT6768) LineageOS installer (TUI).
 //! Steps: prepare → connect → backup → build → install; each runs alone or in order via [Next].
 //! Builds the latest LineageOS GSI as a Magisk (root + hiding) or vanilla variant.
 //! Tools: stock restore, boot diagnostics.
@@ -100,7 +100,7 @@ fn unlock_step(ctx: &Ctx, st: &mut State) -> Result<Vec<String>> {
 /// 2. Connect the device.
 fn connect(ctx: &Ctx, st: &mut State) -> Result<Vec<String>> {
     let s = st.dev.connect(ctx)?;
-    let (complete, _) = device::backups_for(&s.gpt);
+    let (complete, _) = device::backups_for(s);
     match complete {
         Some(b) => ctx.ok(tr!("backup-found", &b.summary())),
         None => ctx.info(tr!("connect-no-backup")),
@@ -121,7 +121,7 @@ fn backup(ctx: &Ctx, st: &mut State) -> Result<Vec<String>> {
 fn build_step(ctx: &Ctx, st: &mut State) -> Result<Vec<String>> {
     let bk = match &st.backup {
         Some(b) => b.clone(),
-        None => device::choose_backup(ctx, st.dev.gpt(), true)?,
+        None => device::choose_backup(ctx, st.dev.session(), true)?,
     };
     if !bk.stock() {
         bail!(tr!("build-not-stock"));
@@ -185,9 +185,9 @@ fn addons(ctx: &Ctx, dl: &std::path::Path, extras: &[Extra]) -> Result<build::Ad
 fn install(ctx: &Ctx, st: &mut State) -> Result<Vec<String>> {
     let State { dev, backup, build, .. } = st;
     let (label, variant) = dev.with(ctx, |s| {
-        let bk = match backup.as_ref().filter(|b| s.gpt.same_family(&b.gpt).is_ok()) {
+        let bk = match backup.as_ref().filter(|b| s.owns(b).is_ok()) {
             Some(b) => b.clone(),
-            None => device::backups_for(&s.gpt).0.context(tr!("ui-need-backup"))?,
+            None => device::backups_for(s).0.context(tr!("ui-need-backup"))?,
         };
         let b = match build.as_ref().filter(|b| b.get("backup").ok() == Some(bk.name.as_str())) {
             Some(b) => build::Build::load(&b.dir).context("build disappeared")?,
@@ -230,13 +230,12 @@ fn flash(ctx: &Ctx, s: &mut Session, bk: &Backup, b: &build::Build) -> Result<()
     if b.get("backup")? != bk.name || Some(b.get("backup_super_sha256")?) != bk.sums.get("super.img").map(String::as_str) {
         bail!("build was made from a different backup");
     }
-    if let Err(why) = s.gpt.same_family(&bk.gpt) {
-        bail!("{} ({why})", tr!("restore-wrong-device"));
-    }
+    s.owns(bk)?;
     let gpt_changed = b.get("gpt_changed")? == "1";
     let (target_primary, target_backup) = if gpt_changed {
         (std::fs::read(b.dir.join("gpt/primary.img"))?, std::fs::read(b.dir.join("gpt/backup.img"))?)
     } else {
+        bk.verify(ctx, &["EFI_part.img", "gpt_tail.img"])?;
         (bk.primary_gpt()?, std::fs::read(bk.file("gpt_tail.img"))?)
     };
     let dev_head = s.read_vec(0, gpt::PRIMARY_SECTORS)?;
@@ -282,7 +281,7 @@ fn flash(ctx: &Ctx, s: &mut Session, bk: &Backup, b: &build::Build) -> Result<()
 /// Tool: stock restore.
 fn restore(ctx: &Ctx, st: &mut State) -> Result<Vec<String>> {
     st.dev.with(ctx, |s| {
-        let bk = device::pick_backup(ctx, &s.gpt)?;
+        let bk = device::pick_backup(ctx, s)?;
         device::run_restore(ctx, s, &bk)
     })?;
     st.dev.reboot(ctx);
@@ -323,18 +322,14 @@ mod tests {
         let lpdump = std::fs::read_to_string(b.dir.join("lpdump.txt")).unwrap();
         assert_eq!(lpdump.contains(npc_connect::build::magisk::PART), variant == Variant::Magisk);
         if variant == Variant::Magisk {
-            assert_eq!(b.get("modules").unwrap(), "npc-microg npc-audio-fix npc-black-backlight");
-            assert_eq!(b.get("apps").unwrap(), "shizuku");
+            assert_eq!(b.get("modules").unwrap(), "npc-microg");
+            assert_eq!(b.get("apps").unwrap(), "shizuku npc-led");
             for id in b.get("modules").unwrap().split(' ') {
                 let z = std::fs::read(b.dir.join(format!("modules/{id}.zip"))).unwrap();
                 let names = ["META-INF/com/google/android/update-binary", "META-INF/com/google/android/updater-script", "module.prop"];
                 assert_eq!(npc_connect::build::magisk::unzip(&z, &names).unwrap().len(), 3, "{id}.zip");
             }
             assert_eq!(build::Extra::last_selection(), vec![true; build::Extra::ALL.len()]);
-        }
-        let old = npc_connect::paths::get().root.join("tests/data/lineage-22.2-vanilla-20261128-211934/fstab.rk30board");
-        if let Ok(o) = std::fs::read(old) {
-            assert_eq!(std::fs::read(b.dir.join("fstab.rk30board")).unwrap(), o, "vendor fstab differs from fstabpatch.py");
         }
         eprintln!("{}", std::fs::read_to_string(b.dir.join("manifest.txt")).unwrap());
     }

@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Toss Front 1.5 - post-fs-data, every boot, before Magisk's post-fs-data.
+# Naver Pay Connect - post-fs-data, every boot, before Magisk's post-fs-data.
 # 1) If the npc_magisk index changed (first boot / reinstall), extract files:
 #    /data/adb/magisk binaries (replaces the app's 'additional setup'), Magisk app, chosen modules
 #    (mod-<id>.zip -> /data/adb/modules/<id>), chosen apps (app-<id>.apk/.conf -> /data/adb/npc/apps, installed by npc-hide.sh)

@@ -30,6 +30,8 @@ pub struct Session {
     pub flash_sectors: u64,
     /// eMMC CID (device identity, recorded in backups and checked on restore).
     pub cid: [u8; 16],
+    /// The one seccfg write a session may make has been spent (see `unlock_write`).
+    unlock_used: bool,
 }
 
 /// Opens the device in BootROM/preloader mode; on a Linux permission error, offers a temporary udev rule.
@@ -159,7 +161,7 @@ pub fn connect(ctx: &Ctx) -> Result<Session> {
             Ok(())
         })?;
         let gpt = Gpt::parse(&head).context(tr!("device-gpt-invalid"))?;
-        let s = Session { da, gpt, flash_sectors, cid };
+        let s = Session { da, gpt, flash_sectors, cid, unlock_used: false };
         ctx.ok(tr!("usb-ready"));
         ctx.info(tr!("device-emmc", &fmt::bytes(flash_sectors * 512), &s.gpt.guid_string()));
         return Ok(s);
@@ -181,7 +183,7 @@ impl Session {
         Ok(())
     }
 
-    /// Small read (no progress).
+    /// Small read (no progress, not cancellable).
     pub fn read_vec(&mut self, start: u64, count: u64) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity((count * 512) as usize);
         self.da.read(Region::User, start, count, &mut |b| {
@@ -191,18 +193,70 @@ impl Session {
         Ok(out)
     }
 
-    /// Reads a range into sink (progress reported).
+    /// Reads a range into sink (progress reported, cancellable). A cancel leaves the DA mid-transfer, so the session
+    /// is then unusable and `Device::with` drops it.
     pub fn read_range(&mut self, ctx: &Ctx, label: &str, start: u64, count: u64, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        self.read_region(ctx, label, Region::User, start, count, true, sink)
+    }
+
+    /// Reads from any eMMC region. `cancel = false` for read-backs that belong to a write: once a write sequence
+    /// has started it runs to the end.
+    #[allow(clippy::too_many_arguments)]
+    fn read_region(
+        &mut self,
+        ctx: &Ctx,
+        label: &str,
+        region: Region,
+        start: u64,
+        count: u64,
+        cancel: bool,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         let total = count * 512;
         let mut done = 0u64;
-        self.da.read(Region::User, start, count, &mut |b| {
+        self.da.read(region, start, count, &mut |b| {
             sink(b)?;
             done += b.len() as u64;
             ctx.progress(label, done, total);
-            ctx.check()
+            if cancel { ctx.check() } else { Ok(()) }
         })?;
         ctx.progress_clear();
         Ok(())
+    }
+
+    /// Sectors of an eMMC region as reported by the DA.
+    pub fn region_sectors(&self, r: Region) -> u64 {
+        self.da.region_sectors(r)
+    }
+
+    /// Whether the DA stream is out of sync (an interrupted command); the session must not be reused.
+    pub fn poisoned(&self) -> bool {
+        self.da.poisoned()
+    }
+
+    /// Strict check before writing anything from a backup: same GPT family **and** the same eMMC CID.
+    /// A backup without a recorded CID, or a device whose CID reads as blank, is refused.
+    pub fn owns(&self, bk: &Backup) -> Result<()> {
+        self.gpt.same_family(&bk.gpt).map_err(|why| anyhow!("{} ({why})", tr!("restore-wrong-device")))?;
+        if self.cid.iter().all(|&b| b == 0) || self.cid.iter().all(|&b| b == 0xff) {
+            bail!("{} (eMMC CID unreadable)", tr!("restore-wrong-device"));
+        }
+        match bk.info.get("emmc_cid") {
+            Some(c) if *c == hash::hex(&self.cid) => Ok(()),
+            Some(_) => bail!("{} (different eMMC CID)", tr!("restore-wrong-device")),
+            None => bail!("{} (backup has no eMMC CID)", tr!("restore-wrong-device")),
+        }
+    }
+
+    /// Lenient match for listing backups: GPT family, and the CID if the backup recorded one (partial backups
+    /// write info.txt only at the end). Writes always go through `owns`.
+    pub fn may_own(&self, bk: &Backup) -> bool {
+        self.gpt.same_family(&bk.gpt).is_ok() && bk.info.get("emmc_cid").is_none_or(|c| *c == hash::hex(&self.cid))
+    }
+
+    /// The seccfg partition range on the device, if any.
+    fn seccfg(&self) -> Option<(u64, u64)> {
+        self.gpt.part("seccfg").map(|p| (p.start, p.count))
     }
 
     /// Writes `count` sectors from `src`; DA transfers happen in whole chunks, so progress is per chunk.
@@ -225,8 +279,41 @@ impl Session {
         Ok(hash::hex(&h.finalize()))
     }
 
-    /// Writes, then reads the range back and compares SHA-256. Not interruptible while writing.
+    /// Writes, then reads the range back and compares SHA-256. Not interruptible (write or read-back).
+    /// Refuses any range touching seccfg: that partition is written only by `unlock_write` and `restore_seccfg`.
     pub fn write_verify(&mut self, ctx: &Ctx, name: &str, start: u64, src: Src) -> Result<()> {
+        self.write_verify_inner(ctx, name, start, src, false)
+    }
+
+    /// Full restore only: writes the backup's whole seccfg partition back (returns the device to its stock lock state).
+    pub fn restore_seccfg(&mut self, ctx: &Ctx, file: &Path) -> Result<()> {
+        let (start, count) = self.seccfg().context(tr!("unlock-no-seccfg"))?;
+        if std::fs::metadata(file)?.len() != count * 512 {
+            bail!("seccfg: backup image size does not match the partition");
+        }
+        self.write_verify_inner(ctx, "seccfg", start, Src::File(file), true)
+    }
+
+    /// The single fenced seccfg write: exactly the first sector, exactly once per session, only if the device still
+    /// holds `before`, and only if `before`→`after` is a valid unlock (`unlock::check_candidate`). Read back after.
+    pub fn unlock_write(&mut self, before: &[u8], after: &[u8]) -> Result<()> {
+        if self.unlock_used {
+            bail!("unlock: this session already made its one seccfg write — refusing another");
+        }
+        unlock::check_candidate(before, after)?;
+        let (start, _) = self.seccfg().context(tr!("unlock-no-seccfg"))?;
+        if self.read_vec(start, 1)? != before {
+            bail!("unlock: seccfg changed since it was read — refusing");
+        }
+        self.unlock_used = true;
+        self.da.write(Region::User, start, after)?;
+        if self.read_vec(start, 1)? != after {
+            bail!(tr!("unlock-readback-failed"));
+        }
+        Ok(())
+    }
+
+    fn write_verify_inner(&mut self, ctx: &Ctx, name: &str, start: u64, src: Src, allow_seccfg: bool) -> Result<()> {
         let bytes = match &src {
             Src::File(p) => std::fs::metadata(p)?.len(),
             Src::Bytes(b) => b.len() as u64,
@@ -237,8 +324,14 @@ impl Session {
         }
         let count = bytes / 512;
         let end = start + count;
-        if self.flash_sectors > 0 && end > self.flash_sectors {
+        if self.flash_sectors == 0 || end > self.flash_sectors {
             bail!("{name}: beyond the end of the eMMC");
+        }
+        if let Some((ss, sc)) = self.seccfg() {
+            let overlaps = start < ss + sc && ss < end;
+            if overlaps && !(allow_seccfg && start == ss && count == sc) {
+                bail!("{name}: write would touch seccfg — refused (only the unlock step writes it)");
+            }
         }
         ctx.head(tr!("write-part", name, &format!("{start:#x}"), &fmt::bytes(bytes)));
         let mut reader: Box<dyn Read> = match src {
@@ -249,7 +342,7 @@ impl Session {
         let written =
             self.write_range(ctx, &tr!("write-progress", name), start, count, &mut reader).with_context(|| tr!("write-failed", name))?;
         let mut h = Sha256::new();
-        self.read_range(ctx, &tr!("verify-progress", name), start, count, &mut |b| {
+        self.read_region(ctx, &tr!("verify-progress", name), Region::User, start, count, false, &mut |b| {
             h.update(b);
             Ok(())
         })
@@ -259,11 +352,6 @@ impl Session {
         }
         ctx.ok(tr!("write-ok", name));
         Ok(())
-    }
-
-    /// Direct DA access for steps that need the raw eMMC (unlock reads/writes seccfg on the USER region).
-    pub fn da(&mut self) -> &mut Da {
-        &mut self.da
     }
 
     /// Reboots normally.
@@ -396,9 +484,9 @@ impl Backup {
     }
 }
 
-/// This device's backups (same disk GUID and layout family): (latest complete, latest incomplete).
-pub fn backups_for(dev: &Gpt) -> (Option<Backup>, Option<Backup>) {
-    let mine: Vec<Backup> = Backup::all().into_iter().filter(|b| dev.same_family(&b.gpt).is_ok()).collect();
+/// This device's backups (GPT family and CID, `Session::may_own`): (latest complete, latest incomplete).
+pub fn backups_for(s: &Session) -> (Option<Backup>, Option<Backup>) {
+    let mine: Vec<Backup> = Backup::all().into_iter().filter(|b| s.may_own(b)).collect();
     let complete = mine.iter().rev().find(|b| b.complete()).cloned();
     let partial = mine.iter().rev().find(|b| !b.complete()).cloned();
     (complete, partial)
@@ -415,7 +503,9 @@ pub struct VendorInfo {
 
 pub fn vendor_info(super_img: &Path, work: &Path) -> Result<VendorInfo> {
     let md = lp::Metadata::read(&mut File::open(super_img)?)?;
-    let v = md.part("vendor").context("super has no vendor partition")?;
+    // A/B supers name logical partitions with the slot suffix (vendor_a); slot a is the one in use.
+    let named = |base: &str| md.part(base).or_else(|| md.part(&format!("{base}_a")));
+    let v = named("vendor").context("super has no vendor partition")?;
     std::fs::create_dir_all(work)?;
     let vp = work.join("vendor-probe.img");
     lp::extract(super_img, v, &vp, &mut |_, _| Ok(()))?;
@@ -427,44 +517,13 @@ pub fn vendor_info(super_img: &Path, work: &Path) -> Result<VendorInfo> {
             device: ext4::prop(&props, "ro.product.vendor.device").unwrap_or_default(),
             build: ext4::prop(&props, "ro.vendor.build.version.incremental").unwrap_or_default(),
             sepolicy: String::from_utf8_lossy(&sep).trim().to_string(),
-            stock_layout: md.part("product").is_some() || md.part("system_ext").is_some(),
+            stock_layout: named("product").is_some() || named("system_ext").is_some(),
         })
     })();
     let _ = std::fs::remove_file(&vp);
     r
 }
 
-/// Whether any 1 MiB block is all 0xCC (what the stock Loader returns instead of real data).
-struct DumpCheck {
-    h: Sha256,
-    block: Vec<u8>,
-    cc_blocks: u64,
-}
-
-impl DumpCheck {
-    fn new() -> Self {
-        DumpCheck { h: Sha256::new(), block: Vec::with_capacity(1 << 20), cc_blocks: 0 }
-    }
-    fn feed(&mut self, mut b: &[u8]) {
-        self.h.update(b);
-        while !b.is_empty() {
-            let take = ((1 << 20) - self.block.len()).min(b.len());
-            self.block.extend_from_slice(&b[..take]);
-            b = &b[take..];
-            if self.block.len() == 1 << 20 {
-                self.flush_block();
-            }
-        }
-    }
-    fn flush_block(&mut self) {
-        if !self.block.is_empty() && self.block.iter().all(|&x| x == 0xcc) {
-            self.cc_blocks += 1;
-        }
-        self.block.clear();
-    }
-}
-
-/// Full eMMC backup (never writes to the device). With `resume`, skips verified files.
 /// Dumps a whole eMMC boot region (boot1/boot2) to `<name>.img`, resuming if already hashed.
 fn dump_region(
     ctx: &Ctx,
@@ -475,7 +534,7 @@ fn dump_region(
     name: &str,
     region: Region,
 ) -> Result<()> {
-    let count = s.da().region_sectors(region);
+    let count = s.region_sectors(region);
     if count == 0 {
         return Ok(());
     }
@@ -491,15 +550,11 @@ fn dump_region(
     let mut h = Sha256::new();
     let label = tr!("backup-progress", name);
     let total = count * 512;
-    let mut off = 0u64;
-    s.da().read(region, 0, count, &mut |b| {
+    s.read_region(ctx, &label, region, 0, total / 512, true, &mut |b| {
         h.update(b);
         w.write_all(b)?;
-        off += b.len() as u64;
-        ctx.progress(&label, off, total);
         Ok(())
     })?;
-    ctx.progress_clear();
     w.flush()?;
     drop(w);
     let hx = hash::hex(&h.finalize());
@@ -511,6 +566,7 @@ fn dump_region(
     Ok(())
 }
 
+/// Full eMMC backup (never writes to the device). With `resume`, skips verified files.
 pub fn run_backup(ctx: &Ctx, s: &mut Session, include_userdata: bool, resume: Option<Backup>) -> Result<Backup> {
     let p = paths::get();
     let dir = match &resume {
@@ -531,7 +587,13 @@ pub fn run_backup(ctx: &Ctx, s: &mut Session, include_userdata: bool, resume: Op
         }
     }
 
-    // 1) GPT + idbloader area (LBA 0 to 0x1FFF, 4 MiB)
+    // 1) Primary GPT and everything up to the first partition (at most 4 MiB), so no partition is ever in two images.
+    let efi_count = s.gpt.parts.iter().map(|p| p.start).min().unwrap_or(8192).min(8192);
+    if efi_count < gpt::PRIMARY_SECTORS {
+        bail!(tr!("device-gpt-invalid"));
+    }
+    // A failed or cancelled read leaves the DA out of sync, so there is no in-session retry: the step fails, the
+    // session is dropped, and running the step again resumes from the files already hashed.
     let mut dump = |ctx: &Ctx, s: &mut Session, name: &str, start: u64, count: u64| -> Result<String> {
         let file = format!("{name}.img");
         let path = dir.join(&file);
@@ -541,42 +603,31 @@ pub fn run_backup(ctx: &Ctx, s: &mut Session, include_userdata: bool, resume: Op
             ctx.ok(tr!("backup-skip-done", name));
             return Ok(h.clone());
         }
-        for attempt in 1..=2 {
-            ctx.check()?;
-            ctx.head(tr!("backup-reading", name, &format!("{start:#x}"), &fmt::bytes(count * 512)));
-            let part = dir.join(format!("{file}.part"));
-            let mut w = std::io::BufWriter::new(File::create(&part)?);
-            let mut chk = DumpCheck::new();
-            let t0 = Instant::now();
-            let r = s.read_range(ctx, &tr!("backup-progress", name), start, count, &mut |b| {
-                chk.feed(b);
-                w.write_all(b)?;
-                Ok(())
-            });
-            chk.flush_block();
-            w.flush()?;
-            drop(w);
-            if let Err(e) = r {
-                ctx.warn(tr!("backup-read-retry", name, &attempt.to_string(), &format!("{e:#}")));
-                continue;
-            }
-            if chk.cc_blocks > 0 {
-                ctx.warn(tr!("backup-cc", name, &chk.cc_blocks.to_string()));
-                continue;
-            }
-            let h = hash::hex(&chk.h.finalize());
-            std::fs::rename(&part, &path)?;
-            let rate = (count * 512) as f64 / t0.elapsed().as_secs_f64().max(0.001);
-            ctx.ok(tr!("backup-part-ok", name, &format!("{}/s", fmt::bytes(rate as u64))));
-            let mut pf = std::fs::OpenOptions::new().create(true).append(true).open(&progress_file)?;
-            writeln!(pf, "{file}\t{h}")?;
-            done.insert(file, h.clone());
-            return Ok(h);
-        }
-        bail!(tr!("backup-part-failed", name))
+        ctx.check()?;
+        ctx.head(tr!("backup-reading", name, &format!("{start:#x}"), &fmt::bytes(count * 512)));
+        let part = dir.join(format!("{file}.part"));
+        let mut w = std::io::BufWriter::new(File::create(&part)?);
+        let mut h = Sha256::new();
+        let t0 = Instant::now();
+        s.read_range(ctx, &tr!("backup-progress", name), start, count, &mut |b| {
+            h.update(b);
+            w.write_all(b)?;
+            Ok(())
+        })
+        .with_context(|| tr!("backup-part-failed", name))?;
+        w.flush()?;
+        drop(w);
+        let h = hash::hex(&h.finalize());
+        std::fs::rename(&part, &path)?;
+        let rate = (count * 512) as f64 / t0.elapsed().as_secs_f64().max(0.001);
+        ctx.ok(tr!("backup-part-ok", name, &format!("{}/s", fmt::bytes(rate as u64))));
+        let mut pf = std::fs::OpenOptions::new().create(true).append(true).open(&progress_file)?;
+        writeln!(pf, "{file}\t{h}")?;
+        done.insert(file, h.clone());
+        Ok(h)
     };
 
-    dump(ctx, s, "EFI_part", 0, 8192)?;
+    dump(ctx, s, "EFI_part", 0, efi_count)?;
     let mut efi = vec![0u8; 34 * 512];
     File::open(dir.join("EFI_part.img"))?.read_exact(&mut efi)?;
     let g = Gpt::parse(&efi).context(tr!("device-gpt-invalid"))?;
@@ -639,7 +690,7 @@ pub fn run_backup(ctx: &Ctx, s: &mut Session, include_userdata: bool, resume: Op
 
 /// Ensures a complete backup of this device (reuses one or creates it).
 pub fn ensure_backup(ctx: &Ctx, s: &mut Session) -> Result<Backup> {
-    let (complete, partial) = backups_for(&s.gpt);
+    let (complete, partial) = backups_for(s);
     if let Some(b) = complete {
         ctx.ok(tr!("backup-found", &b.summary()));
         return Ok(b);
@@ -662,8 +713,8 @@ pub fn ensure_backup(ctx: &Ctx, s: &mut Session) -> Result<Backup> {
 }
 
 /// Picks one of this device's backups (asks if several).
-pub fn pick_backup(ctx: &Ctx, dev: &Gpt) -> Result<Backup> {
-    let mine: Vec<Backup> = Backup::all().into_iter().rev().filter(|b| b.complete() && dev.same_family(&b.gpt).is_ok()).collect();
+pub fn pick_backup(ctx: &Ctx, s: &Session) -> Result<Backup> {
+    let mine: Vec<Backup> = Backup::all().into_iter().rev().filter(|b| b.complete() && s.owns(b).is_ok()).collect();
     match mine.len() {
         0 => bail!(tr!("restore-no-backup")),
         1 => Ok(mine.into_iter().next().unwrap()),
@@ -679,16 +730,14 @@ pub fn pick_backup(ctx: &Ctx, dev: &Gpt) -> Result<Backup> {
 
 /// Restores stock from a backup; every write is read back and compared.
 pub fn run_restore(ctx: &Ctx, s: &mut Session, bk: &Backup) -> Result<()> {
-    if let Err(why) = s.gpt.same_family(&bk.gpt) {
-        bail!("{} ({why})", tr!("restore-wrong-device"));
-    }
+    s.owns(bk)?;
     let full = ctx
         .choice(tr!("restore-set-ask"), vec![tr!("restore-set-default").into(), tr!("restore-set-full").into()])?
         .ok_or(crate::ui::Cancelled)?
         == 1;
     let restore_ud = bk.userdata_included() && ctx.yes_no(tr!("restore-userdata-ask"), false)?;
     let mut set: Vec<String> = if full {
-        bk.gpt.parts.iter().map(|p| p.name.clone()).filter(|n| n != "userdata").collect()
+        bk.gpt.parts.iter().map(|p| p.name.clone()).filter(|n| n != "userdata" && n != "seccfg").collect()
     } else {
         // Slot-aware, and only what the backup actually has: this device's partition set is not fully known.
         ["super", "boot", "vbmeta", "dtbo", "vendor_boot", "init_boot", "md_udc", "misc", "metadata"]
@@ -702,6 +751,9 @@ pub fn run_restore(ctx: &Ctx, s: &mut Session, bk: &Backup) -> Result<()> {
     }
     let mut files: Vec<String> = vec!["EFI_part.img".into(), "gpt_tail.img".into()];
     files.extend(set.iter().map(|n| format!("{n}.img")));
+    if full && bk.gpt.part("seccfg").is_some() {
+        files.push("seccfg.img".into());
+    }
     ctx.head(tr!("restore-checking"));
     bk.verify(ctx, &files.iter().map(String::as_str).collect::<Vec<_>>())?;
 
@@ -723,6 +775,9 @@ pub fn run_restore(ctx: &Ctx, s: &mut Session, bk: &Backup) -> Result<()> {
     for n in &set {
         let (start, _) = bk.part(n)?;
         s.write_verify(ctx, n, start, Src::File(&bk.file(&format!("{n}.img"))))?;
+    }
+    if full && bk.gpt.part("seccfg").is_some() {
+        s.restore_seccfg(ctx, &bk.file("seccfg.img"))?;
     }
     if !restore_ud {
         let (start, _) = bk.part("userdata")?;
@@ -746,7 +801,7 @@ impl Device {
         self.s.is_some()
     }
 
-    /// Connect step: always reconnects (fine if a RAM Loader is already running).
+    /// Connect step: always reconnects (the previous DA session, if any, is dropped first).
     pub fn connect(&mut self, ctx: &Ctx) -> Result<&mut Session> {
         self.s = None;
         self.s = Some(connect(ctx)?);
@@ -754,17 +809,24 @@ impl Device {
     }
 
     /// Runs f on the connected device, connecting first if needed.
-    /// On a device error the state is unknown, so the connection is dropped (the next step reconnects).
+    /// On a device error the state is unknown, so the connection is dropped (the next step reconnects). A cancel
+    /// keeps it only if no DA command was cut short.
     pub fn with<R>(&mut self, ctx: &Ctx, f: impl FnOnce(&mut Session) -> Result<R>) -> Result<R> {
         if self.s.is_none() {
             ctx.info(tr!("ui-auto-connect"));
             self.s = Some(connect(ctx)?);
         }
-        let r = f(self.s.as_mut().unwrap());
-        if r.as_ref().is_err_and(|e| !e.is::<crate::ui::Cancelled>()) {
+        let s = self.s.as_mut().unwrap();
+        let r = f(s);
+        if s.poisoned() || r.as_ref().is_err_and(|e| !e.is::<crate::ui::Cancelled>()) {
             self.s = None;
         }
         r
+    }
+
+    /// The connected session, if any (read-only; for matching backups without connecting).
+    pub fn session(&self) -> Option<&Session> {
+        self.s.as_ref()
     }
 
     /// Reboots and ends the connection.
@@ -781,11 +843,11 @@ impl Device {
 }
 
 /// Backups selectable without a device: the connected device's if any, else all complete ones (asks if several).
-pub fn choose_backup(ctx: &Ctx, dev: Option<&Gpt>, stock_only: bool) -> Result<Backup> {
+pub fn choose_backup(ctx: &Ctx, dev: Option<&Session>, stock_only: bool) -> Result<Backup> {
     let mut v: Vec<Backup> = Backup::all()
         .into_iter()
         .rev()
-        .filter(|b| b.complete() && (!stock_only || b.stock()) && dev.is_none_or(|g| g.same_family(&b.gpt).is_ok()))
+        .filter(|b| b.complete() && (!stock_only || b.stock()) && dev.is_none_or(|s| s.may_own(b)))
         .collect();
     match v.len() {
         0 => bail!(tr!("ui-need-backup")),

@@ -1,6 +1,10 @@
 > [!CAUTION]
 > **면책 조항:** 이 프로젝트는 개인이 만든 비공식 도구이며, 네이버페이(네이버파이낸셜)·제조사와 관계가 없습니다. 어떠한 보증도 하지 않으며, 이 도구를 써서 생기는 데이터 손실, 부팅 실패, 기기 손상, 보증·계약상 불이익의 책임은 모두 사용자에게 있습니다.
 
+> [!WARNING]
+> **결제 단말입니다.** RPMB·보안 요소·결제 키·서버 쪽 등록 정보는 백업할 수 없습니다. 백업으로 파티션을 순정 상태로 되돌려도
+> 결제 기능은 돌아오지 않을 수 있습니다. 결제에 쓰지 않을 여유 기기에만 쓰세요.
+
 <div align="center">
 
 # 네이버페이 커넥트 펌웨어 도구
@@ -46,11 +50,11 @@ mtkclient, fastboot, adb, Python 같은 다른 도구는 필요 없습니다. �
 
 Magisk 판으로 설치하면 빌드할 때 'LED 컨트롤 앱'을 고를 수 있고, 첫 부팅 때 루트 권한이 미리 허락된 상태로 설치됩니다. (vanilla 판에서는 LED sysfs 에 쓸 권한이 없어 동작하지 않습니다.)
 
-APK 만들기 (Android SDK 필요):
+APK 만들기 (Android SDK, Gradle 8.9 이상 필요, 저장소 맨 위 폴더에서):
 
 ```sh
-cd app && ./gradlew assembleRelease
-cp build/outputs/apk/release/app-release.apk ../downloads/npc-led.apk
+gradle :app:assembleRelease
+cp app/build/outputs/apk/release/app-release.apk downloads/npc-led.apk
 ```
 
 `downloads/npc-led.apk` 또는 `app/build/outputs/apk/…`에 APK 가 있으면 빌드 단계의 선택 목록에 나타납니다.

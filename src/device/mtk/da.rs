@@ -60,6 +60,9 @@ pub struct EmmcInfo {
 pub struct Da {
     usb: Usb,
     pub info: EmmcInfo,
+    /// Set while a command is in flight and left set if it did not finish (error or cancel). The stream may then hold
+    /// unread frames, so every later command is refused: a leftover data frame must never be taken as a status.
+    poisoned: bool,
 }
 
 impl Da {
@@ -75,7 +78,7 @@ impl Da {
         brom::jump_da(&mut usb, 0x4000_0000).context("jump DA")?;
         std::thread::sleep(Duration::from_millis(500));
         usb.set_timeout(Duration::from_secs(10));
-        let mut d = Da { usb, info: EmmcInfo::default() };
+        let mut d = Da { usb, info: EmmcInfo::default(), poisoned: false };
         d.sync()?;
         d.setup()?;
         d.info = d.read_emmc_info()?;
@@ -112,10 +115,11 @@ impl Da {
         Ok((dt, data))
     }
 
+    /// A status frame carries exactly one u32; anything else means the stream is not where we think it is.
     fn recv_u32(&mut self) -> Result<u32> {
         let (_, d) = self.recv()?;
-        if d.len() < 4 {
-            bail!("DA short status ({} bytes)", d.len());
+        if d.len() != 4 {
+            bail!("DA status frame has {} bytes, expected 4", d.len());
         }
         Ok(u32::from_le_bytes(d[0..4].try_into().unwrap()))
     }
@@ -164,47 +168,70 @@ impl Da {
         }
     }
 
-    // ---------------------------------------------------------- read/write ---
-
-    /// Reads `count` sectors from `start` in `region`, feeding each chunk to `sink`.
-    pub fn read(&mut self, region: Region, start: u64, count: u64, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        self.send_u32(DT_PROTOCOL_FLOW, CMD_READ_FLASH)?;
-        self.send_u32(DT_MESSAGE, region.code())?;
-        self.send_bytes(DT_MESSAGE, &(start * 512).to_le_bytes())?;
-        self.send_bytes(DT_MESSAGE, &(count * 512).to_le_bytes())?;
-        self.expect_ok("read_flash start")?;
-        let mut left = count * 512;
-        self.usb.set_timeout(Duration::from_secs(30));
-        while left > 0 {
-            let (_, chunk) = self.recv()?;
-            if chunk.is_empty() {
-                bail!("read_flash returned no data with {left} bytes left");
-            }
-            let take = chunk.len().min(left as usize);
-            sink(&chunk[..take])?;
-            left -= take as u64;
-        }
-        self.usb.set_timeout(Duration::from_secs(10));
-        self.expect_ok("read_flash end")
+    /// Whether an earlier command was cut short; the session must then be dropped and the device reconnected.
+    pub fn poisoned(&self) -> bool {
+        self.poisoned
     }
 
-    /// Writes `data` (whole sectors) to `start` in `region`.
-    pub fn write(&mut self, region: Region, start: u64, data: &[u8]) -> Result<()> {
+    /// Runs one command, marking the session unusable unless it completes.
+    fn guarded<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        if self.poisoned {
+            bail!("DA session is out of sync after an interrupted command; reconnect the device");
+        }
+        self.poisoned = true;
+        let r = f(self)?;
+        self.poisoned = false;
+        Ok(r)
+    }
+
+    // ---------------------------------------------------------- read/write ---
+
+    /// Reads `count` sectors from `start` in `region`, feeding each chunk to `sink`. Exactly `count * 512` bytes
+    /// must arrive: a short or long answer is an error, never data.
+    pub fn read(&mut self, region: Region, start: u64, count: u64, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        self.guarded(|d| {
+            d.send_u32(DT_PROTOCOL_FLOW, CMD_READ_FLASH)?;
+            d.send_u32(DT_MESSAGE, region.code())?;
+            d.send_bytes(DT_MESSAGE, &(start * 512).to_le_bytes())?;
+            d.send_bytes(DT_MESSAGE, &(count * 512).to_le_bytes())?;
+            d.expect_ok("read_flash start")?;
+            let mut left = count * 512;
+            d.usb.set_timeout(Duration::from_secs(30));
+            while left > 0 {
+                let (_, chunk) = d.recv()?;
+                if chunk.is_empty() {
+                    bail!("read_flash returned no data with {left} bytes left");
+                }
+                if chunk.len() as u64 > left {
+                    bail!("read_flash returned {} bytes with only {left} left", chunk.len());
+                }
+                sink(&chunk)?;
+                left -= chunk.len() as u64;
+            }
+            d.usb.set_timeout(Duration::from_secs(10));
+            d.expect_ok("read_flash end")
+        })
+    }
+
+    /// Writes `data` (whole sectors) to `start` in `region`. Only `Session` calls this, through its write fences.
+    pub(in crate::device) fn write(&mut self, region: Region, start: u64, data: &[u8]) -> Result<()> {
         if !data.len().is_multiple_of(512) {
             bail!("write not sector-aligned ({} bytes)", data.len());
         }
-        self.send_u32(DT_PROTOCOL_FLOW, CMD_WRITE_FLASH)?;
-        self.send_u32(DT_MESSAGE, region.code())?;
-        self.send_bytes(DT_MESSAGE, &(start * 512).to_le_bytes())?;
-        self.send_bytes(DT_MESSAGE, &(data.len() as u64).to_le_bytes())?;
-        self.expect_ok("write_flash start")?;
-        self.usb.set_timeout(Duration::from_secs(60));
-        for chunk in data.chunks(512 * 1024) {
-            self.send_bytes(DT_MESSAGE, chunk)?;
-            self.expect_ok("write_flash chunk")?;
-        }
-        self.usb.set_timeout(Duration::from_secs(10));
-        self.expect_ok("write_flash end")
+        self.guarded(|d| {
+            d.send_u32(DT_PROTOCOL_FLOW, CMD_WRITE_FLASH)?;
+            d.send_u32(DT_MESSAGE, region.code())?;
+            d.send_bytes(DT_MESSAGE, &(start * 512).to_le_bytes())?;
+            d.send_bytes(DT_MESSAGE, &(data.len() as u64).to_le_bytes())?;
+            d.expect_ok("write_flash start")?;
+            d.usb.set_timeout(Duration::from_secs(60));
+            for chunk in data.chunks(512 * 1024) {
+                d.send_bytes(DT_MESSAGE, chunk)?;
+                d.expect_ok("write_flash chunk")?;
+            }
+            d.usb.set_timeout(Duration::from_secs(10));
+            d.expect_ok("write_flash end")
+        })
     }
 
     /// Reboots the device.

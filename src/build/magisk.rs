@@ -34,6 +34,17 @@ const RC: &str = include_str!("../../data/magisk/npc.rc");
 const BOOT_SH: &str = include_str!("../../data/magisk/npc-boot.sh");
 const HIDE_SH: &str = include_str!("../../data/magisk/npc-hide.sh");
 
+/// SHA-256 over the embedded boot scripts (part of the build cache key).
+pub fn embedded_sha256() -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in [RC, BOOT_SH, HIDE_SH] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    crate::hash::hex(&h.finalize())
+}
+
 /// Preinit (module sepolicy.rule) partition. /data is unencrypted ext4, so Magisk would pick userdata too.
 const PREINIT: &str = "userdata";
 
@@ -327,7 +338,7 @@ mod tests {
         let m = Magisk::load(std::fs::read(&a.path).unwrap()).unwrap();
         let stock = vec![
             CpioEntry::new("init", S_IFREG | 0o750, b"stock-init".repeat(100)),
-            CpioEntry::new("fstab.rk30board", S_IFREG | 0o640, b"fstab".to_vec()),
+            CpioEntry::new("fstab.mt6768", S_IFREG | 0o640, b"fstab".to_vec()),
             CpioEntry::new("dev", S_IFDIR | 0o755, vec![]),
         ];
         let out = m.patch_ramdisk(&stock, "abc").unwrap();
@@ -354,7 +365,6 @@ mod tests {
         assert!(boot_sh.contains(&format!("VER={}\n", m.version_code)));
         let mods = crate::build::modules::bundled().unwrap();
         let pl = m.payload(&mods, &[]).unwrap();
-        assert!(String::from_utf8_lossy(&pl[..4096]).contains("\nmod-npc-audio-fix.zip "));
         assert!(pl.starts_with(b"NPCMAGISK 1 0 0\nmagisk.apk 1 "));
         assert_eq!(pl.len() % 4096, 0);
     }

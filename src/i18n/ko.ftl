@@ -3,7 +3,7 @@
 # {0} {1} … are filled in by the program; keep them when translating.
 # To add a language, copy this file to src/i18n/<lang>.ftl (e.g. en.ftl) and translate the values;
 #   it is used when LANG or NPC_LANG=<lang>. Missing keys fall back to Korean.
-# Do not translate the confirmation words (FLASH, RESTORE).
+# Do not translate the confirmation words (FLASH, RESTORE, UNLOCK).
 lang-name = 한국어
 
 # --- App ---
@@ -57,11 +57,11 @@ los-menu-diag = 부팅 문제 진단
 
 step-connect-desc = 기기를 PC 에 연결하고 BootROM + Download Agent 상태로 만듭니다 (eMMC 에는 쓰지 않음). 실행하면 연결 방법이 화면에 나옵니다.\nLinux 에서 USB 권한이 없으면 실행 중에만 쓰는 임시 규칙을, Windows 에서 드라이버가 없으면 WinUSB 설치(Zadig)를 안내합니다.\n연결은 이후 단계에서 계속 씁니다. 다른 단계에서 연결이 필요하면 자동으로 이 과정을 먼저 합니다.
 step-backup-desc = 기기의 eMMC 전체(USER 영역 + boot1·boot2)를 backup/<시각>/ 에 저장합니다. 기기에는 아무것도 쓰지 않습니다. 이 기기의 백업이 이미 있으면 그대로 씁니다.\nuserdata(개인 데이터)는 고를 수 있습니다. 빼도 파티션 복구는 됩니다(공장 초기화 상태로).\n이 폴더는 순정으로 돌아가는 유일한 수단입니다. 다른 곳에도 복사해 두고, 다른 사람과 공유하지 마세요.\n다만 RPMB·보안 요소·결제 키는 백업에 들어가지 않습니다. 되돌려도 결제 기능이 돌아오지 않을 수 있습니다.
-menu-restore-desc = 이 기기의 백업으로 순정 상태를 되돌립니다. 부팅이 안 될 때도 됩니다.\n기본: 파티션 표, super, boot, recovery, vbmeta, dtbo, misc, metadata, security 를 백업 내용으로 쓰고 userdata 는 비웁니다(공장 초기화). 백업에 userdata 가 있으면 그대로 되돌릴 수도 있습니다.\n모든 기록은 다시 읽어 확인하며, 쓰기 전에 확인 문구(RESTORE)를 입력합니다.
+menu-restore-desc = 이 기기의 백업으로 순정 상태를 되돌립니다. 부팅이 안 될 때도 됩니다.\n기본: 파티션 표, super, boot, vbmeta, dtbo, vendor_boot, init_boot, md_udc, misc, metadata 중 백업에 있는 것을 백업 내용으로 쓰고 userdata 는 비웁니다(공장 초기화). 백업에 userdata 가 있으면 그대로 되돌릴 수도 있습니다.\n모든 기록은 다시 읽어 확인하며, 쓰기 전에 확인 문구(RESTORE)를 입력합니다.
 
 los-prepare-desc = 네이버페이 커넥트(Npay_connect, MediaTek MT6768) 전용입니다. 다른 기기에 쓰지 마세요. 이 프로그램은 어떠한 보증도 하지 않습니다.\n\n결제 단말입니다. RPMB·보안 요소·결제 키는 백업에 들어가지 않으므로, 한 번 설치하면 결제 기능을 되살리지 못할 수 있습니다. 여유 기기에만 쓰세요.\n\n처음 화면의 절차를 차례대로 진행합니다. Enter 를 누르면 아직 끝나지 않은 첫 단계를 실행하고, 번호로 원하는 단계를 골라 실행할 수도 있습니다.\n\n이 단계: 기기 연결에 필요한 Download Agent 와 payload 를 downloads/ 에 받고 SHA-256 으로 확인합니다. LineageOS GSI 와 Magisk 는 빌드 단계에서 받습니다. 기기는 아직 필요 없습니다.
-los-build-desc = 설치 이미지를 만듭니다 (기기 불필요). 먼저 종류를 고릅니다:\n· Magisk — 루팅(Magisk 최신 버전) + 루팅 숨기기: Zygisk·DenyList 를 켜 두고, 루트 권한을 주지 않은 앱에는 루팅을 자동으로 숨깁니다. Magisk 앱도 첫 부팅 때 자동 설치. 그다음 함께 넣을 것을 고릅니다(숫자로 켜고 끄기): microG, 스피커 잡음 수정, 검은 화면 백라이트 끄기, Shizuku Next(앱)\n· vanilla — 루트 없음\n최신 LineageOS GSI(약 1 GB)와 최신 Magisk 를 downloads/ 에 받고(이미 받았으면 확인만), 백업한 순정 vendor·odm 과 합쳐 만듭니다.\n· GSI 가 순정 vendor(Android 11) 를 지원하는지(SELinux 30.0 매핑, VNDK 30) 확인, vendor·boot 의 fstab 수정, dm-verity 를 끈 vbmeta 를 로컬 키로 서명\n· super 를 약 3 GiB 로 키웁니다 (userdata 가 그만큼 줄고, 복구하면 원래대로)\n같은 백업·최신 GSI·최신 Magisk·같은 종류로 만든 빌드가 있으면 다시 만들지 않습니다. 결과: output/lineageos-<버전>[-magisk]-<시각>/
-los-install-desc = 빌드를 기기에 씁니다: (필요하면) 파티션 표, super, boot, vbmeta, security(잠금 기록) 비우기, metadata·userdata 비우기.\n기기의 앱과 데이터가 모두 지워집니다. 부트로더는 건드리지 않습니다. 쓰기 전에 확인 문구(FLASH)를 입력하고, 쓴 내용은 모두 다시 읽어 확인한 뒤 재부팅합니다.\n첫 부팅은 5~10분 걸릴 수 있습니다. 구글 앱(GApps)은 포함하지 않습니다.
+los-build-desc = 설치 이미지를 만듭니다 (기기 불필요). 먼저 종류를 고릅니다:\n· Magisk — 루팅(Magisk 최신 버전) + 루팅 숨기기: Zygisk·DenyList 를 켜 두고, 루트 권한을 주지 않은 앱에는 루팅을 자동으로 숨깁니다. Magisk 앱도 첫 부팅 때 자동 설치. 그다음 함께 넣을 것을 고릅니다(숫자로 켜고 끄기): microG, Shizuku Next(앱), LED 컨트롤 앱\n· vanilla — 루트 없음\n최신 LineageOS GSI(약 1 GB)와 최신 Magisk 를 downloads/ 에 받고(이미 받았으면 확인만), 백업한 순정 vendor·odm 과 합쳐 만듭니다.\n· GSI 가 순정 vendor 를 지원하는지(vendor 의 SELinux 버전 매핑, VNDK) 확인, vendor·boot 의 fstab 수정, dm-verity 를 끈 vbmeta 를 로컬 키로 서명\n· 순정 super 에 들어가지 않으면 super 를 키웁니다 (userdata 가 그만큼 줄고, 복구하면 원래대로)\n같은 백업·최신 GSI·최신 Magisk·같은 종류로 만든 빌드가 있으면 다시 만들지 않습니다. 결과: output/lineageos-<버전>[-magisk]-<시각>/
+los-install-desc = 빌드를 기기에 씁니다: (필요하면) 파티션 표, super, boot, vbmeta, metadata·userdata 비우기.\n기기의 앱과 데이터가 모두 지워집니다. 부트로더는 건드리지 않습니다. 쓰기 전에 확인 문구(FLASH)를 입력하고, 쓴 내용은 모두 다시 읽어 확인한 뒤 재부팅합니다.\n첫 부팅은 5~10분 걸릴 수 있습니다. 구글 앱(GApps)은 포함하지 않습니다.
 los-menu-diag-desc = 설치 후 부팅이 안 될 때 씁니다. 기기에는 아무것도 쓰지 않습니다.\n어디까지 부팅했는지(1단계 마운트, /data 포맷), 들어 있는 빌드, 순정 recovery 로그(last_kmsg)를 읽어 output/diag/ 에 저장합니다.\n로그를 남기려면: 재부팅되는 순간 초기화 버튼을 눌러 순정 recovery 로 들어간 뒤(데이터 삭제는 고르지 말고) 재부팅으로 나온 다음, 전원을 뽑고 진단을 실행하세요.
 
 # --- Status ---
@@ -69,7 +69,7 @@ status-os = PC: {0} · 폴더 {1}
 status-free = 여유 공간: {0}
 status-backups = 백업 {0}개 · 최근: {1}
 status-no-backup = 백업 없음 ('백업' 단계에서 만듭니다)
-status-connected = 기기: 연결됨 (MaskROM + RAM Loader)
+status-connected = 기기: 연결됨 (BootROM + Download Agent)
 status-not-connected = 기기: 아직 연결 안 함
 los-status-gsi-yes = LineageOS {0} GSI: 받아 둠
 los-status-gsi-no = LineageOS {0} GSI: 아직 안 받음 ('빌드' 단계에서 받습니다, 약 1.2 GB)
@@ -149,8 +149,6 @@ backup-reading = {0} 읽기 (시작 {1}, {2})
 backup-progress = 백업 중: {0}
 backup-skip-done = {0}: 이미 받음, 건너뜀
 backup-part-ok = {0} 완료 ({1})
-backup-read-retry = {0} 읽기 실패 (시도 {1}): {2}
-backup-cc = {0}: 0xCC 로 채워진 영역 {1} MiB — Loader 가 실제 데이터를 주지 않았습니다. 다시 읽습니다
 backup-part-failed = {0} 를 백업하지 못했습니다. 전원을 뽑고 다시 연결한 뒤 다시 실행하면 이어서 합니다
 backup-skip-userdata = userdata 는 건너뜁니다 (선택)
 backup-vendor = 순정 vendor: {0}, 빌드 {1}
@@ -175,8 +173,8 @@ restore-no-backup = 이 기기의 완전한 백업이 없습니다 (다른 기�
 restore-pick = 어느 백업으로 되돌릴까요?
 restore-wrong-device = 기기의 파티션 표가 이 백업과 맞지 않습니다. 다른 기기이거나 다른 백업입니다
 restore-set-ask = 무엇을 되돌릴까요?
-restore-set-default = 기본 (권장): 파티션 표, super, boot, recovery, vbmeta, dtbo, misc, metadata, security
-restore-set-full = 전체: 부트로더 영역(idbloader, uboot, trust)까지 — 기본 복구 후에도 부팅이 안 될 때만
+restore-set-default = 기본 (권장): 파티션 표, super, boot, vbmeta, dtbo, vendor_boot, init_boot, md_udc, misc, metadata (백업에 있는 것만)
+restore-set-full = 전체: 백업의 모든 파티션 (seccfg 포함 — 부트로더가 다시 잠깁니다) — 기본 복구 후에도 부팅이 안 될 때만
 restore-userdata-ask = 백업한 userdata(개인 데이터)까지 그대로 되돌릴까요? (약 12 GB, 느림. '아니오' 면 공장 초기화 상태)
 restore-checking = 백업 확인
 restore-plan = 백업 {0} 으로 되돌립니다: {1}
@@ -209,7 +207,7 @@ build-gsi-ok = GSI: Android {0}, 보안 패치 {1}, {2}
 build-vendor-fstab = vendor fstab 수정
 build-vendor-fstab-ok = vendor fstab 수정 완료 ({0}곳)
 build-boot = boot.img: 1단계 fstab 수정
-build-boot-ok = boot.img 준비 (커널·resource·dtb 그대로)
+build-boot-ok = boot.img 준비 (커널·dtb 그대로)
 build-vbmeta = vbmeta.img: dm-verity 끔, 로컬 키 서명
 build-vbmeta-ok = vbmeta.img 준비
 build-key-created = 로컬 AVB 서명 키를 만들었습니다: {0}
@@ -231,10 +229,10 @@ flash-verify-file = 확인 중: {0}
 flash-build-damaged = 설치 파일 {0} 이 손상됐습니다. 해당 output 폴더를 지우고 다시 실행하세요
 flash-plan = 설치: {0} ({1}) · 백업 {2}
 flash-gpt-change = 파티션 표를 바꿉니다 (super {0})
-los-flash-confirm = 기기의 앱과 데이터가 모두 지워지고 LineageOS {0} 이(가) 설치됩니다. 부트로더는 건드리지 않으며, 언제든 순정으로 되돌릴 수 있습니다.
+los-flash-confirm = 기기의 앱과 데이터가 모두 지워지고 LineageOS {0} 이(가) 설치됩니다. 부트로더는 건드리지 않습니다. 파티션은 백업으로 순정 상태로 되돌릴 수 있지만, RPMB·보안 요소·결제 키는 백업에 없으므로 결제 기능까지 돌아온다는 보장은 없습니다.
 los-flash-done = 기록 완료
 los-installed = LineageOS {0} 설치 완료
-los-first-boot-magisk = Magisk: 부팅이 끝나고 잠시 뒤 Magisk 앱이 자동으로 설치되고, Zygisk·DenyList 가 켜져 있습니다. 루트 권한을 준 앱 말고는 모든 앱에 루팅이 숨겨집니다 (30초마다 새 앱도 확인). 루트가 필요한 앱은 Magisk 앱 → DenyList 설정에서 빼면 루트를 요청할 수 있습니다. Magisk 앱 자체를 숨기려면 Magisk 앱 → 설정 → '앱 숨기기'. 빌드 때 고른 모듈은 첫 부팅부터 적용되고(필요 없으면 Magisk 앱 → 모듈에서 끄거나 지우기; microG 는 microG 설정 → 자체 점검에서 확인, 설정 파일은 /data/adb/plf/), 고른 앱은 Magisk 앱 다음에 자동으로 설치됩니다. Shizuku Next 는 루트 권한이 미리 허락돼 있어, 앱에서 루트로 '시작' 을 한 번 누르면 묻지 않고 시작됩니다(앱 설정에서 부팅 때 자동 시작을 켤 수 있음).
+los-first-boot-magisk = Magisk: 부팅이 끝나고 잠시 뒤 Magisk 앱이 자동으로 설치되고, Zygisk·DenyList 가 켜져 있습니다. 루트 권한을 준 앱 말고는 모든 앱에 루팅이 숨겨집니다 (30초마다 새 앱도 확인). 루트가 필요한 앱은 Magisk 앱 → DenyList 설정에서 빼면 루트를 요청할 수 있습니다. Magisk 앱 자체를 숨기려면 Magisk 앱 → 설정 → '앱 숨기기'. 빌드 때 고른 모듈은 첫 부팅부터 적용되고(필요 없으면 Magisk 앱 → 모듈에서 끄거나 지우기; microG 는 microG 설정 → 자체 점검에서 확인, 설정 파일은 /data/adb/npc/), 고른 앱은 Magisk 앱 다음에 자동으로 설치됩니다. Shizuku Next 는 루트 권한이 미리 허락돼 있어, 앱에서 루트로 '시작' 을 한 번 누르면 묻지 않고 시작됩니다(앱 설정에서 부팅 때 자동 시작을 켤 수 있음).
 los-variant-ask = 만들 종류를 고르세요
 los-variant-magisk = LineageOS {0} + Magisk (최신) — 루팅 + 숨기기 (넣을 모듈·앱은 다음 화면에서 고름)
 los-variant-vanilla = LineageOS {0} vanilla — 루트 없음
@@ -262,7 +260,7 @@ diag-ext4 = 이름 '{0}', 만든 시각 {1}, 마지막 마운트 {2}, 마운트 
 diag-cache = 순정 recovery 로그 저장: {0}
 diag-cache-none = cache 가 ext4 가 아닙니다 (recovery 로그 없음)
 diag-hint = 실패 원인은 보통 cache-last_kmsg.txt 에 남습니다. 언제든 '순정으로 되돌리기' 로 복구할 수 있습니다.
-diag-reboot-ask = 기기를 재부팅할까요? ('아니오' 면 MaskROM 상태로 둡니다 — 바로 복구·재설치 가능)
+diag-reboot-ask = 기기를 재부팅할까요? ('아니오' 면 BootROM(Download Agent) 상태로 둡니다 — 바로 복구·재설치 가능)
 diag-saved = 진단 결과: {0}
 # --- 기기 연결 (MediaTek) ---
 device-fastboot-body = 기기가 fastboot 모드입니다. 이 프로그램은 fastboot 를 쓰지 않습니다. 전원을 뽑았다가 USB 를 꽂은 채로 다시 전원을 넣어 프리로더 모드로 들어가세요.
@@ -277,12 +275,14 @@ backup-layout-read = 기기에서 파티션 표를 읽었습니다 ({0}개)
 build-no-fstab = vendor 또는 boot 램디스크에서 fstab 파일을 찾지 못했습니다
 # --- 부트로더 잠금 해제 ---
 step-unlock = 잠금 해제
-step-unlock-desc = 부트로더 잠금을 해제합니다. seccfg 파티션의 첫 512바이트(잠금 상태 기록) 한 곳만 고쳐 쓰고, 쓴 뒤 다시 읽어 확인합니다.\n잠금이 풀려 있어야 설치 단계에서 만든 boot·vbmeta 를 기기가 받아들입니다.\n\n되돌릴 수 없습니다. 제조사 보증과 결제 기능에 영향이 있을 수 있고, RPMB·보안 요소·결제 키는 백업에 들어가지 않습니다.\n이 단계 전에 '백업' 을 먼저 끝내세요.
+step-unlock-desc = 부트로더 잠금을 해제합니다. seccfg 파티션의 첫 512바이트(잠금 상태 기록) 한 곳만 고쳐 쓰고, 쓴 뒤 다시 읽어 확인합니다.\n잠금이 풀려 있어야 설치 단계에서 만든 boot·vbmeta 를 기기가 받아들입니다.\n\n되돌릴 수 없습니다. 제조사 보증과 결제 기능에 영향이 있을 수 있고, RPMB·보안 요소·결제 키는 백업에 들어가지 않습니다.\n이 기기의 완전한 백업이 없거나, 백업의 seccfg 가 기기와 다르면 진행하지 않습니다.
 unlock-no-seccfg = 기기에 seccfg 파티션이 없습니다. 이 기기가 맞는지 확인하세요
 unlock-wrong-size = seccfg 크기가 예상과 다릅니다 ({0}). 진행하지 않습니다
+unlock-need-backup = 이 기기의 완전한 백업이 없습니다. 잠금 해제 전에 원래 seccfg 가 PC 에 있어야 합니다. '백업' 단계를 먼저 실행하세요
+unlock-backup-differs = 기기의 seccfg 가 백업 {0} 의 seccfg 와 다릅니다. 지금 상태를 다시 백업한 뒤 진행하세요
 unlock-already = 부트로더가 이미 잠금 해제 상태입니다
 unlock-explain = 잠금 상태 기록 한 섹터(512바이트)만 고쳐 씁니다. 다른 바이트는 그대로 두고, 쓴 뒤 파티션 전체를 다시 읽어 확인합니다.
-unlock-irreversible = 되돌릴 수 없습니다. 결제 기능이 영구히 동작하지 않게 될 수 있습니다. 백업을 먼저 끝냈는지 확인하세요.
+unlock-irreversible = 되돌리지 못할 수 있습니다. RPMB·보안 요소·결제 키는 백업에 들어가지 않으므로, 나중에 순정으로 복구해도 결제 기능이 영구히 동작하지 않을 수 있습니다.
 unlock-confirm = 부트로더 잠금을 해제합니다. 계속하려면 UNLOCK 을 입력하세요
 unlock-writing = seccfg 잠금 상태 기록을 씁니다
 unlock-verify = seccfg 다시 읽는 중

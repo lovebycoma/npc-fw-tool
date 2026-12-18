@@ -7,8 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Read-only by default; only the release job gets write access.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -70,8 +71,12 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: android-actions/setup-android@v3
+      # No wrapper is committed; AGP 8.7 needs Gradle 8.9 or newer.
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
       - name: Build APK
-        run: ./gradlew --no-daemon :app:assembleRelease
+        run: gradle --no-daemon :app:assembleRelease
       - name: Package
         run: |
           mkdir dist
@@ -83,7 +88,11 @@ jobs:
 
   release:
     needs: [linux, windows, app]
+    # Publish only from main, also when started by hand.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
