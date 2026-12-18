@@ -1,6 +1,0 @@
-id=npc-black-backlight
-name=Black screen backlight off (Toss Front 1.5)
-version=1
-versionCode=1
-author=tf-fw-tool
-description=Turns the backlight off while the whole screen is black and back on as soon as anything appears. Settings: /data/adb/npc/black-backlight.conf

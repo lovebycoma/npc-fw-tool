@@ -1,2 +1,0 @@
-# Default; post-fs-data.sh rewrites this from /data/adb/npc/audio-fix.conf before Magisk loads it.
-ro.audio.flinger_standbytime_ms=300

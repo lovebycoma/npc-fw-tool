@@ -223,10 +223,6 @@ fn unpack_7z(ctx: &Ctx, src: &Path, dst: &Path) -> Result<()> {
 pub enum Extra {
     /// Module npc-microg (latest microG, microg.rs)
     Microg,
-    /// Module npc-audio-fix (data/modules)
-    AudioFix,
-    /// Module npc-black-backlight (data/modules)
-    BlackBacklight,
     /// App Shizuku Next (latest, apps.rs)
     Shizuku,
     /// App: this repository's LED control app (apps.rs, local APK)
@@ -234,13 +230,11 @@ pub enum Extra {
 }
 
 impl Extra {
-    pub const ALL: [Extra; 5] = [Extra::Microg, Extra::AudioFix, Extra::BlackBacklight, Extra::Shizuku, Extra::Led];
+    pub const ALL: [Extra; 3] = [Extra::Microg, Extra::Shizuku, Extra::Led];
     /// Module or app id (name used in the manifest's modules= / apps=)
     pub fn id(self) -> &'static str {
         match self {
             Extra::Microg => microg::ID,
-            Extra::AudioFix => "npc-audio-fix",
-            Extra::BlackBacklight => "npc-black-backlight",
             Extra::Shizuku => apps::SHIZUKU_ID,
             Extra::Led => apps::LED_ID,
         }
@@ -252,8 +246,6 @@ impl Extra {
     pub fn label(self) -> &'static str {
         match self {
             Extra::Microg => "los-extra-microg",
-            Extra::AudioFix => "los-extra-audio-fix",
-            Extra::BlackBacklight => "los-extra-black-backlight",
             Extra::Shizuku => "los-extra-shizuku",
             Extra::Led => "los-extra-led",
         }

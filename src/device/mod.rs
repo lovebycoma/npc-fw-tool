@@ -648,7 +648,7 @@ pub fn ensure_backup(ctx: &Ctx, s: &mut Session) -> Result<Backup> {
         Some(b) if ctx.yes_no(tr!("backup-resume-ask", &b.name), true)? => Some(b),
         _ => None,
     };
-    let need = 4u64 << 30;
+    let need = 40u64 << 30;
     if let Some(free) = host::free_space(&paths::get().backup)
         && free < need
     {
@@ -690,7 +690,12 @@ pub fn run_restore(ctx: &Ctx, s: &mut Session, bk: &Backup) -> Result<()> {
     let mut set: Vec<String> = if full {
         bk.gpt.parts.iter().map(|p| p.name.clone()).filter(|n| n != "userdata").collect()
     } else {
-        ["super", "boot", "recovery", "vbmeta", "dtbo", "misc", "metadata", "security"].map(String::from).to_vec()
+        // Slot-aware, and only what the backup actually has: this device's partition set is not fully known.
+        ["super", "boot", "vbmeta", "dtbo", "vendor_boot", "init_boot", "md_udc", "misc", "metadata"]
+            .iter()
+            .map(|n| bk.slot(n))
+            .filter(|n| bk.gpt.part(n).is_some() && bk.sums.contains_key(&format!("{n}.img")))
+            .collect()
     };
     if restore_ud {
         set.push("userdata".into());

@@ -240,8 +240,6 @@ los-variant-magisk = LineageOS {0} + Magisk (최신) — 루팅 + 숨기기 (넣
 los-variant-vanilla = LineageOS {0} vanilla — 루트 없음
 los-extras-ask = Magisk 판에 함께 넣을 것을 고르세요
 los-extra-microg = microG (최신) — 구글 서비스 대체(푸시·위치·계정), GApps 없이
-los-extra-audio-fix = 스피커 잡음 수정 — 소리가 끝난 뒤 몇 초 동안 나는 잡음 없애기
-los-extra-black-backlight = 검은 화면 백라이트 끄기 — 화면 전체가 검정이면 백라이트를 끔
 los-extra-shizuku = Shizuku Next (최신, 앱) — 다른 앱에 시스템 권한 API 제공, 루트 권한 미리 허락
 los-first-boot = 첫 부팅은 5~10분 걸릴 수 있습니다(/data 포맷). 15분이 지나도 부팅되지 않으면 '부팅 문제 진단' 또는 '순정으로 되돌리기' 를 실행하세요.
 
@@ -295,3 +293,4 @@ flash-need-unlock = 부트로더가 잠겨 있습니다. '잠금 해제' 단계�
 los-extra-led = LED 컨트롤 앱
 app-led-missing = LED 컨트롤 앱 APK 를 찾지 못했습니다. app/ 을 Gradle 로 빌드하거나 downloads/{0} 에 두세요
 app-led-found = LED 컨트롤 앱 APK: {0}
+diag-no-part = 이 기기에는 {0} 파티션이 없습니다 (건너뜀)

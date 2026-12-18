@@ -4,7 +4,7 @@
 //! Tools: stock restore, boot diagnostics.
 
 use anyhow::{Context, Result, bail};
-use npc_connect::build::{self, Extra, Variant, apps, magisk, microg, modules};
+use npc_connect::build::{self, Extra, Variant, apps, magisk, microg};
 use npc_connect::device::diag;
 use npc_connect::device::{self, Backup, Device, Session, Src};
 use npc_connect::format::gpt;
@@ -174,7 +174,6 @@ fn addons(ctx: &Ctx, dl: &std::path::Path, extras: &[Extra]) -> Result<build::Ad
     for e in extras {
         match e {
             Extra::Microg => mods.push(microg::module(ctx, dl)?),
-            Extra::AudioFix | Extra::BlackBacklight => mods.push(modules::bundled_one(e.id())?),
             Extra::Shizuku => app_list.push(apps::shizuku(ctx, dl)?),
             Extra::Led => app_list.push(apps::led(ctx, dl)?),
         }

@@ -1,9 +1,11 @@
 //! Optional modules for the Magisk build (chosen at build time, build::Extra). Stored in npc_magisk as `mod-<id>.zip`;
 //! on first boot npc-boot.sh unpacks them to /data/adb/modules/<id> (Magisk applies them in the same boot).
 //!
-//! - npc-audio-fix       : remove the hiss for a few seconds after playback (data/modules/npc-audio-fix)
-//! - npc-black-backlight : backlight off while the screen is all black (data/modules/npc-black-backlight)
-//! - npc-microg          : microG Services + Companion (FakeStore), latest GitHub release at build time (microg.rs)
+//! - npc-microg : microG Services + Companion (FakeStore), latest GitHub release at build time (microg.rs)
+//!
+//! There are no bundled modules yet: the Toss Front tool's audio and backlight fixes were specific to that
+//! hardware (ES8316 codec, Rockchip backlight node) and do not apply here. Device-specific modules go into
+//! data/modules/<id>/ and are listed in BUNDLED once we know what this terminal needs.
 
 use anyhow::{Result, bail};
 
@@ -13,6 +15,7 @@ pub struct Module {
     pub zip: Vec<u8>,
 }
 
+#[allow(unused_macros)] // used again as soon as a device-specific module is added
 macro_rules! embed {
     ($id:literal, [$($p:literal),* $(,)?]) => {
         ($id, &[$(($p, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/data/modules/", $id, "/", $p)) as &[u8])),*])
@@ -23,10 +26,7 @@ macro_rules! embed {
 type Files = &'static [(&'static str, &'static [u8])];
 
 /// Bundled module (id, files).
-const BUNDLED: &[(&str, Files)] = &[
-    embed!("npc-audio-fix", ["module.prop", "system.prop", "post-fs-data.sh", "service.sh"]),
-    embed!("npc-black-backlight", ["module.prop", "service.sh"]),
-];
+const BUNDLED: &[(&str, Files)] = &[];
 
 /// Bundled modules.
 pub fn bundled() -> Result<Vec<Module>> {
@@ -143,7 +143,12 @@ mod tests {
 
     #[test]
     fn installable_zip_has_installer() {
-        let m = bundled_one("npc-audio-fix").unwrap();
+        // Built here rather than taken from BUNDLED: there are no bundled modules for this device yet.
+        let files = vec![
+            ("module.prop".to_string(), b"id=npc-test\nname=test\n".to_vec()),
+            ("service.sh".to_string(), b"#!/system/bin/sh\n".to_vec()),
+        ];
+        let m = Module { id: "npc-test", zip: zip_store(&files).unwrap() };
         let z = m.installable_zip().unwrap();
         let got = crate::build::magisk::unzip_where(&z, &|_| true).unwrap();
         assert_eq!(got["META-INF/com/google/android/updater-script"], b"#MAGISK\n");

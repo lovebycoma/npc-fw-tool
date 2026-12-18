@@ -9,7 +9,7 @@
 T=${0%/*}
 M=$T/magisk
 D=/data/adb
-P=$D/plf
+P=$D/npc
 VER=@MAGISK_VER_CODE@
 
 log() { echo "npc-magisk: $*" > /dev/kmsg; }
@@ -76,7 +76,7 @@ else
     ok=0
     while read -r name off size sum; do
       case "$name" in
-        PLFMAGISK) ok=1; continue ;;
+        NPCMAGISK) ok=1; continue ;;
         END) break ;;
         ''|*/*) ok=0; break ;;
       esac
