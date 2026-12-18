@@ -5,8 +5,13 @@
 
 use crate::download::Pinned;
 
-/// MediaTek hardware code of the MT6768/MT6769 family, reported by BootROM and preloader.
+/// MediaTek hardware code of the MT6768/MT6769 family, reported by BootROM and preloader (GET_HW_CODE).
 pub const HWCODE: u16 = 0x0707;
+
+/// SoC code the Download Agent image keys its per-chip entries by (MT6768 = 0x6768). This is NOT the BootROM
+/// `HWCODE` 0x0707: the DA file (`MTK_AllInOne_DA`) indexes entries by the marketing SoC number, so the stage-1/2
+/// regions are looked up with this value.
+pub const DA_CODE: u16 = 0x6768;
 
 /// Watchdog control register; must be disabled before the DA takes over or the SoC resets mid-transfer.
 pub const WDT_REG: u32 = 0x1000_7000;

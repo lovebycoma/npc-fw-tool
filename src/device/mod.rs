@@ -92,16 +92,19 @@ fn windows_driver(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Waits for the device, brings it to BootROM, loads the payload + Download Agent, and reads the GPT.
+/// Waits for the device, brings it to BootROM, loads the Download Agent, and reads the GPT.
 ///
-/// The DA runs from RAM only; nothing is written to the eMMC here. The seccfg unlock needs the DA extension,
-/// so that extra blob is loaded lazily by the unlock step, not here.
+/// The DA runs from RAM only; nothing is written to the eMMC here. The device is insecure (SBC/SLA/DAA clear), so the
+/// DA loads without a BootROM exploit payload. The seccfg unlock needs the DA extension, so that extra blob is loaded
+/// lazily by the unlock step, not here.
 pub fn connect(ctx: &Ctx) -> Result<Session> {
     let p = paths::get();
-    let payload = std::fs::read(download::fetch(ctx, &pins::PAYLOAD, &p.downloads)?)?;
     let da_img = std::fs::read(download::fetch(ctx, &pins::DA, &p.downloads)?)?;
     let mut asked = false;
     let mut shown = false;
+    // Loading the DA from the preloader would skip the EMI step, but this device's preloader rejects the DA
+    // (SEND_DA final status 0x7024), so it is only tried on request; the BootROM path is the default.
+    let mut via_preloader = std::env::var_os("NPC_PRELOADER_DA").is_some();
     loop {
         ctx.check()?;
         match usb::detect() {
@@ -144,22 +147,55 @@ pub fn connect(ctx: &Ctx) -> Result<Session> {
             }
             Err(e) => return Err(e),
         };
-        if usbdev.mode == Mode::Preloader {
-            // The preloader cannot load a DA, so hand control back to the BootROM and wait for it to re-enumerate.
+        let mut da = if usbdev.mode == Mode::Preloader && via_preloader {
+            // Load the DA straight from the preloader: it has already brought DRAM up, so the DA would not need the
+            // EMI/DRAM settings the BootROM path requires. If that fails, the next attempt goes through the BootROM.
             ctx.ok(tr!("device-found", tr!("device-preloader")));
-            ctx.info(tr!("mtk-to-brom"));
-            mtk::preloader::drop_to_brom(ctx, &mut usbdev).context(tr!("mtk-to-brom-failed"))?;
-            drop(usbdev);
-            usbdev = wait_for_brom(ctx, &mut asked, 30)?;
-        }
-        ctx.ok(tr!("device-found", tr!("device-brom")));
-        // BootROM: handshake, confirm hardware code, read the security config (watchdog is left for after the payload).
-        let (hw, cfg) = mtk::brom::init(&mut usbdev).context(tr!("mtk-brom-failed"))?;
-        ctx.detail(tr!("mtk-hwcode", &format!("{hw:#06x}")));
-        let secure = cfg & (mtk::brom::TGT_SBC | mtk::brom::TGT_SLA | mtk::brom::TGT_DAA);
-        ctx.detail(tr!("mtk-target-config", &format!("{cfg:#010x}"), &format!("{secure:#x}")));
-        ctx.info(tr!("mtk-loading-da", pins::DA.name));
-        let mut da = Da::start(usbdev, &payload, &da_img).context(tr!("mtk-da-failed"))?;
+            ctx.info(tr!("mtk-pl-da"));
+            let r = match mtk::preloader::open_session(ctx, &mut usbdev) {
+                Ok(()) => {
+                    ctx.info(tr!("mtk-loading-da", pins::DA.name));
+                    Da::start(ctx, usbdev, &da_img, None)
+                }
+                Err(e) => Err(e),
+            };
+            match r {
+                Ok(da) => da,
+                Err(e) => {
+                    ctx.warn(tr!("mtk-pl-da-fail", &format!("{e:#}")));
+                    via_preloader = false;
+                    // The device is left in an unknown state: wait for it to be unplugged before trying again.
+                    ctx.panel(Some(Panel::Text(tr!("mtk-replug").into(), tr!("mtk-replug-body").into())));
+                    while usb::detect() != Mode::None {
+                        ctx.sleep(Duration::from_millis(500))?;
+                    }
+                    shown = false;
+                    continue;
+                }
+            }
+        } else {
+            if usbdev.mode == Mode::Preloader {
+                // Hand control back to the BootROM and wait for it to re-enumerate.
+                ctx.ok(tr!("device-found", tr!("device-preloader")));
+                ctx.info(tr!("mtk-to-brom"));
+                mtk::preloader::drop_to_brom(ctx, &mut usbdev).context(tr!("mtk-to-brom-failed"))?;
+                drop(usbdev);
+                usbdev = wait_for_brom(ctx, &mut asked, 30)?;
+            }
+            ctx.ok(tr!("device-found", tr!("device-brom")));
+            // BootROM: handshake, confirm hardware code, read the security config. The watchdog is not touched here
+            // (WRITE32 is memory-auth gated in BootROM); the stage-1 DA disables it once it is running.
+            let (hw, cfg) = mtk::brom::init(&mut usbdev).context(tr!("mtk-brom-failed"))?;
+            ctx.detail(tr!("mtk-hwcode", &format!("{hw:#06x}")));
+            let secure = cfg & (mtk::brom::TGT_SBC | mtk::brom::TGT_SLA | mtk::brom::TGT_DAA);
+            ctx.detail(tr!("mtk-target-config", &format!("{cfg:#010x}"), &format!("{secure:#x}")));
+            // Stage-2 runs from DRAM, which the DA brings up only with this model's EMI settings. On this device the
+            // BootROM refuses memory reads and stage-1 cannot read storage, so the settings cannot be taken from the
+            // device; they come from a stock preloader image the user places in downloads/ (model-specific, pinned).
+            let emi = find_emi(ctx, &p.downloads);
+            ctx.info(tr!("mtk-loading-da", pins::DA.name));
+            Da::start(ctx, usbdev, &da_img, emi.as_deref()).context(tr!("mtk-da-failed"))?
+        };
         let flash_sectors = da.region_sectors(Region::User);
         if flash_sectors == 0 {
             bail!(tr!("mtk-no-emmc"));
@@ -177,6 +213,31 @@ pub fn connect(ctx: &Ctx) -> Result<Session> {
         ctx.info(tr!("device-emmc", &fmt::bytes(flash_sectors * 512), &s.gpt.guid_string()));
         return Ok(s);
     }
+}
+
+/// Finds this model's DRAM (EMI) settings in a stock preloader image the user placed in downloads/. Scans files whose
+/// name contains "preloader" first (then any other file up to a few MiB), and returns the EMI from the first one that
+/// parses. Returns None (with instructions) if none is present, and the DA start then reports the settings missing.
+fn find_emi(ctx: &Ctx, downloads: &Path) -> Option<Vec<u8>> {
+    const MAX: u64 = 8 << 20; // a preloader image is well under this
+    let mut files: Vec<PathBuf> = std::fs::read_dir(downloads)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX))
+        .collect();
+    // Try the obvious names first.
+    files.sort_by_key(|p| !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().contains("preloader")));
+    for f in &files {
+        let Ok(data) = std::fs::read(f) else { continue };
+        if let Ok(emi) = mtk::da::extract_emi(&data) {
+            ctx.ok(tr!("mtk-emi-found", &paths::get().rel(f), &fmt::bytes(emi.len() as u64)));
+            return Some(emi);
+        }
+    }
+    ctx.warn(tr!("mtk-emi-missing", &paths::get().rel(downloads)));
+    None
 }
 
 pub enum Src<'a> {

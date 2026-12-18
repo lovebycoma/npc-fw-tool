@@ -20,6 +20,18 @@ use std::time::Duration;
 /// Each sub-step is logged and runs under a short timeout, so a preloader that does not speak this protocol fails
 /// fast and visibly instead of hanging — unverified on real hardware, so the exact drop method may still be wrong.
 pub fn drop_to_brom(ctx: &Ctx, usb: &mut Usb) -> Result<()> {
+    open_session(ctx, usb)?;
+    // JUMP_DA to the BootROM reset path with no DA loaded makes the preloader hand back to BROM; the device then
+    // re-enumerates as 0E8D:0003. The error on the dropped pipe is normal.
+    ctx.detail(tr!("mtk-pl-drop"));
+    let _ = brom::jump_da(usb, 0);
+    std::thread::sleep(Duration::from_millis(200));
+    Ok(())
+}
+
+/// Brings a preloader to the point where it takes download commands: CDC line setup, the one-byte-at-a-time
+/// complement handshake, and the hardware code. Used both before dropping to BROM and before loading the DA directly.
+pub fn open_session(ctx: &Ctx, usb: &mut Usb) -> Result<()> {
     // Fast fail: a non-answering preloader otherwise blocks for the default 10 s per byte.
     usb.set_timeout(Duration::from_secs(3));
 
@@ -45,12 +57,6 @@ pub fn drop_to_brom(ctx: &Ctx, usb: &mut Usb) -> Result<()> {
         Ok(hw) => ctx.detail(tr!("mtk-pl-hwcode", &format!("{hw:#06x}"))),
         Err(e) => ctx.warn(tr!("mtk-pl-hwcode-fail", &e.to_string())),
     }
-
-    // JUMP_DA to the BootROM reset path with no DA loaded makes the preloader hand back to BROM; the device then
-    // re-enumerates as 0E8D:0003. The error on the dropped pipe is normal.
-    ctx.detail(tr!("mtk-pl-drop"));
-    let _ = brom::jump_da(usb, 0);
-    std::thread::sleep(Duration::from_millis(200));
     Ok(())
 }
 

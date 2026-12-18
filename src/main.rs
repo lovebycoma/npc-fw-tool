@@ -88,6 +88,9 @@ fn prepare(ctx: &Ctx, _st: &mut State) -> Result<Vec<String>> {
         }
     }
     ctx.head(tr!("prepare-downloads"));
+    // The DA itself loads without the BootROM exploit payload (the device is insecure). The payload is still fetched:
+    // when the device is in BootROM (DRAM down), bringing up the stage-2 DA needs the EMI/DRAM settings, which have to
+    // come from the preloader image — reachable through this payload. The unlock step fetches its DA extension lazily.
     download::fetch(ctx, &pins::PAYLOAD, &p.downloads)?;
     download::fetch(ctx, &pins::DA, &p.downloads)?;
     Ok(vec![tr!("prepare-done").into()])

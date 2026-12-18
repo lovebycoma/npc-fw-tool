@@ -92,6 +92,15 @@ pub fn detect() -> Mode {
     }
 }
 
+/// Every MediaTek VID:PID currently on the bus, for diagnostics (e.g. whether the DA re-enumerated). Never opens.
+pub fn mtk_ids() -> String {
+    let ids: Vec<String> = nusb::list_devices()
+        .wait()
+        .map(|it| it.filter(|d| d.vendor_id() == MTK_VID).map(|d| format!("{:04x}:{:04x}", d.vendor_id(), d.product_id())).collect())
+        .unwrap_or_default();
+    if ids.is_empty() { "none".into() } else { ids.join(", ") }
+}
+
 /// Failure kinds when opening the device.
 #[derive(Debug)]
 pub enum OpenError {
@@ -216,6 +225,18 @@ impl Usb {
                 break;
             }
         }
+    }
+
+    /// Waits up to `timeout` for one IN transfer and keeps what arrives buffered (nothing is consumed): later reads
+    /// still see it. Returns everything buffered so far. For diagnostics where the device may or may not answer.
+    pub fn peek(&mut self, timeout: Duration) -> Vec<u8> {
+        if self.pending.is_empty() {
+            let len = self.ep_in.max_packet_size();
+            if let Ok(buf) = self.ep_in.transfer_blocking(Buffer::new(len), timeout).into_result() {
+                self.pending.extend_from_slice(&buf);
+            }
+        }
+        self.pending.clone()
     }
 
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
