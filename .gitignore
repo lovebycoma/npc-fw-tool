@@ -1,0 +1,7 @@
+# Folders created at runtime (downloads, device backups, build output, scratch)
+/downloads/
+/backup/
+/output/
+/.work/
+/target/
+/tests/data/

@@ -1,0 +1,8 @@
+# Toss Front 1.5 Magisk auto-setup.
+# magiskinit appends overlay.d rc files to the end of init.rc (before Magisk's own rc) and expands ${MAGISKTMP}.
+# post-fs-data: prepare /data/adb/magisk and settings before 'magisk --post-fs-data'.
+on post-fs-data
+    exec u:r:magisk:s0 0 0 -- ${MAGISKTMP}/npc-boot.sh
+
+on property:sys.boot_completed=1
+    exec_background u:r:magisk:s0 0 0 -- ${MAGISKTMP}/npc-hide.sh

@@ -1,0 +1,85 @@
+# Builds release binaries on pushes to main only (day-to-day work happens on dev).
+# Publishes a GitHub Release v<Cargo version> once per version; bump the version in Cargo.toml to publish a new one.
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN: npc-lineageos
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Check
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --release
+      - name: Build (static)
+        run: cargo build --release --target x86_64-unknown-linux-musl --bin "$BIN"
+      - name: Package
+        run: |
+          mkdir dist
+          cp "target/x86_64-unknown-linux-musl/release/$BIN" "dist/$BIN-linux-x86_64"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --bin $env:BIN
+      - name: Package
+        shell: bash
+        run: |
+          mkdir dist
+          cp "target/release/$BIN.exe" "dist/$BIN-windows-x86_64.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  release:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          tag="v$version"
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "::notice::Release $tag already exists; bump the version in Cargo.toml to publish a new one."
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes ./*
+          fi

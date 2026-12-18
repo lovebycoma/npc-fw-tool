@@ -1,0 +1,794 @@
+//! Device procedures: connect (BootROM → DA), verified writes, full backup, stock restore, bootloader unlock.
+//! Submodules: `usb` (nusb transport, mode detection), `mtk` (BootROM/preloader/DA protocol),
+//! `unlock` (seccfg bootloader unlock), `diag` (boot diagnostics, read-only).
+
+pub mod diag;
+pub mod mtk;
+pub mod unlock;
+pub mod usb;
+
+use crate::format::gpt::{self, Gpt};
+use crate::format::{ext4, lp};
+use crate::ui::{Ctx, Panel};
+use crate::{download, fmt, hash, host, paths, pins, tr};
+use anyhow::{Context, Result, anyhow, bail};
+use mtk::da::{Da, Region};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use usb::{Mode, OpenError, Usb};
+
+/// Device with the Download Agent running, ready to read and write the eMMC.
+pub struct Session {
+    da: Da,
+    /// Device's current primary GPT (on the USER region).
+    pub gpt: Gpt,
+    /// Total sectors of the eMMC USER region.
+    pub flash_sectors: u64,
+    /// eMMC CID (device identity, recorded in backups and checked on restore).
+    pub cid: [u8; 16],
+}
+
+/// Opens the device in BootROM/preloader mode; on a Linux permission error, offers a temporary udev rule.
+fn open(ctx: &Ctx, asked: &mut bool) -> Result<Usb> {
+    loop {
+        match Usb::open() {
+            Ok(u) => return Ok(u),
+            Err(OpenError::Permission) if cfg!(target_os = "linux") && !*asked => {
+                *asked = true;
+                if !ctx.yes_no(tr!("usb-permission-ask", host::UDEV_RULE), true)? {
+                    bail!(tr!("usb-permission-denied"));
+                }
+                let ok = ctx.suspend(|| {
+                    println!("\n{}\n", tr!("usb-sudo-explain"));
+                    host::udev_add_interactive()
+                })?;
+                if !ok {
+                    bail!(tr!("usb-permission-failed"));
+                }
+                ctx.ok(tr!("usb-permission-ok"));
+                std::thread::sleep(Duration::from_millis(800));
+            }
+            Err(OpenError::Permission) => bail!(tr!("usb-permission-failed")),
+            Err(OpenError::NotFound) => bail!(tr!("usb-disappeared")),
+            Err(OpenError::Other(e)) => bail!("{}: {e}", tr!("usb-open-failed")),
+        }
+    }
+}
+
+/// Waits until a device in BootROM mode appears and opens it.
+fn wait_for_brom(ctx: &Ctx, asked: &mut bool, secs: u64) -> Result<Usb> {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        ctx.check()?;
+        if usb::detect() == Mode::Brom
+            && let Ok(u) = open(ctx, asked)
+        {
+            return Ok(u);
+        }
+        ctx.sleep(Duration::from_millis(400))?;
+    }
+    bail!(tr!("usb-no-answer"))
+}
+
+fn windows_driver(ctx: &Ctx) -> Result<()> {
+    ctx.warn(tr!("driver-missing"));
+    if !ctx.yes_no(tr!("driver-ask"), true)? {
+        bail!(tr!("driver-needed"));
+    }
+    let z = download::fetch(ctx, &pins::ZADIG, &paths::get().downloads)?;
+    host::launch_zadig(&z).with_context(|| tr!("driver-launch-failed"))?;
+    ctx.panel(Some(Panel::Driver));
+    while usb::detect() == Mode::NoDriver {
+        ctx.sleep(Duration::from_millis(700))?;
+    }
+    ctx.panel(None);
+    ctx.ok(tr!("driver-ok"));
+    Ok(())
+}
+
+/// Waits for the device, brings it to BootROM, loads the payload + Download Agent, and reads the GPT.
+///
+/// The DA runs from RAM only; nothing is written to the eMMC here. The seccfg unlock needs the DA extension,
+/// so that extra blob is loaded lazily by the unlock step, not here.
+pub fn connect(ctx: &Ctx) -> Result<Session> {
+    let p = paths::get();
+    let payload = std::fs::read(download::fetch(ctx, &pins::PAYLOAD, &p.downloads)?)?;
+    let da_img = std::fs::read(download::fetch(ctx, &pins::DA, &p.downloads)?)?;
+    let mut asked = false;
+    let mut shown = false;
+    loop {
+        ctx.check()?;
+        match usb::detect() {
+            Mode::None => {
+                if !shown {
+                    ctx.head(tr!("connect-wait-log"));
+                    ctx.panel(Some(Panel::Connect));
+                    shown = true;
+                }
+                ctx.sleep(Duration::from_millis(500))?;
+                continue;
+            }
+            Mode::Multiple => {
+                ctx.panel(Some(Panel::Text(tr!("device-multiple").into(), tr!("device-multiple-body").into())));
+                shown = false;
+                ctx.sleep(Duration::from_secs(1))?;
+                continue;
+            }
+            Mode::NoDriver => {
+                ctx.panel(None);
+                windows_driver(ctx)?;
+                continue;
+            }
+            Mode::Fastboot => {
+                ctx.panel(Some(Panel::Text(tr!("device-fastboot").into(), tr!("device-fastboot-body").into())));
+                shown = false;
+                ctx.sleep(Duration::from_secs(1))?;
+                continue;
+            }
+            Mode::Preloader | Mode::Brom => {}
+        }
+        ctx.panel(None);
+        let mut usbdev = open(ctx, &mut asked)?;
+        if usbdev.mode == Mode::Preloader {
+            // The preloader cannot load a DA, so hand control back to the BootROM and wait for it to re-enumerate.
+            ctx.ok(tr!("device-found", tr!("device-preloader")));
+            ctx.info(tr!("mtk-to-brom"));
+            mtk::preloader::drop_to_brom(&mut usbdev).context(tr!("mtk-to-brom-failed"))?;
+            drop(usbdev);
+            usbdev = wait_for_brom(ctx, &mut asked, 30)?;
+        }
+        ctx.ok(tr!("device-found", tr!("device-brom")));
+        // BootROM: handshake, confirm hardware code, disable the watchdog.
+        let hw = mtk::brom::init(&mut usbdev).context(tr!("mtk-brom-failed"))?;
+        ctx.detail(tr!("mtk-hwcode", &format!("{hw:#06x}")));
+        ctx.info(tr!("mtk-loading-da", pins::DA.name));
+        let mut da = Da::start(usbdev, &payload, &da_img).context(tr!("mtk-da-failed"))?;
+        let flash_sectors = da.region_sectors(Region::User);
+        if flash_sectors == 0 {
+            bail!(tr!("mtk-no-emmc"));
+        }
+        let cid = da.info.cid;
+        // Read the primary GPT from the USER region before building the session.
+        let mut head = Vec::with_capacity((gpt::PRIMARY_SECTORS * 512) as usize);
+        da.read(Region::User, 0, gpt::PRIMARY_SECTORS, &mut |b| {
+            head.extend_from_slice(b);
+            Ok(())
+        })?;
+        let gpt = Gpt::parse(&head).context(tr!("device-gpt-invalid"))?;
+        let s = Session { da, gpt, flash_sectors, cid };
+        ctx.ok(tr!("usb-ready"));
+        ctx.info(tr!("device-emmc", &fmt::bytes(flash_sectors * 512), &s.gpt.guid_string()));
+        return Ok(s);
+    }
+}
+
+pub enum Src<'a> {
+    File(&'a Path),
+    Bytes(&'a [u8]),
+    /// That many zero sectors
+    Zeros(u64),
+}
+
+impl Session {
+    /// Rereads the device's primary GPT.
+    pub fn reload_gpt(&mut self) -> Result<()> {
+        let head = self.read_vec(0, gpt::PRIMARY_SECTORS)?;
+        self.gpt = Gpt::parse(&head).context(tr!("device-gpt-invalid"))?;
+        Ok(())
+    }
+
+    /// Small read (no progress).
+    pub fn read_vec(&mut self, start: u64, count: u64) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity((count * 512) as usize);
+        self.da.read(Region::User, start, count, &mut |b| {
+            out.extend_from_slice(b);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Reads a range into sink (progress reported).
+    pub fn read_range(&mut self, ctx: &Ctx, label: &str, start: u64, count: u64, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let total = count * 512;
+        let mut done = 0u64;
+        self.da.read(Region::User, start, count, &mut |b| {
+            sink(b)?;
+            done += b.len() as u64;
+            ctx.progress(label, done, total);
+            ctx.check()
+        })?;
+        ctx.progress_clear();
+        Ok(())
+    }
+
+    /// Writes `count` sectors from `src`; DA transfers happen in whole chunks, so progress is per chunk.
+    /// Device writes are never cancelled (no `ctx.check()` here).
+    fn write_range(&mut self, ctx: &Ctx, label: &str, start: u64, count: u64, src: &mut dyn Read) -> Result<String> {
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; (usb::CHUNK_SECTORS * 512) as usize];
+        let total = count * 512;
+        let mut off = 0;
+        while off < count {
+            let n = usb::CHUNK_SECTORS.min(count - off);
+            let b = &mut buf[..(n * 512) as usize];
+            src.read_exact(b)?;
+            self.da.write(Region::User, start + off, b)?;
+            h.update(&*b);
+            off += n;
+            ctx.progress(label, off * 512, total);
+        }
+        ctx.progress_clear();
+        Ok(hash::hex(&h.finalize()))
+    }
+
+    /// Writes, then reads the range back and compares SHA-256. Not interruptible while writing.
+    pub fn write_verify(&mut self, ctx: &Ctx, name: &str, start: u64, src: Src) -> Result<()> {
+        let bytes = match &src {
+            Src::File(p) => std::fs::metadata(p)?.len(),
+            Src::Bytes(b) => b.len() as u64,
+            Src::Zeros(n) => n * 512,
+        };
+        if bytes == 0 || bytes % 512 != 0 {
+            bail!("{name}: size {bytes} is not a positive multiple of 512");
+        }
+        let count = bytes / 512;
+        let end = start + count;
+        if self.flash_sectors > 0 && end > self.flash_sectors {
+            bail!("{name}: beyond the end of the eMMC");
+        }
+        ctx.head(tr!("write-part", name, &format!("{start:#x}"), &fmt::bytes(bytes)));
+        let mut reader: Box<dyn Read> = match src {
+            Src::File(p) => Box::new(std::io::BufReader::new(File::open(p)?)),
+            Src::Bytes(b) => Box::new(std::io::Cursor::new(b.to_vec())),
+            Src::Zeros(_) => Box::new(std::io::repeat(0).take(bytes)),
+        };
+        let written =
+            self.write_range(ctx, &tr!("write-progress", name), start, count, &mut reader).with_context(|| tr!("write-failed", name))?;
+        let mut h = Sha256::new();
+        self.read_range(ctx, &tr!("verify-progress", name), start, count, &mut |b| {
+            h.update(b);
+            Ok(())
+        })
+        .with_context(|| tr!("readback-failed", name))?;
+        if hash::hex(&h.finalize()) != written {
+            bail!(tr!("readback-mismatch", name));
+        }
+        ctx.ok(tr!("write-ok", name));
+        Ok(())
+    }
+
+    /// Direct DA access for steps that need the raw eMMC (unlock reads/writes seccfg on the USER region).
+    pub fn da(&mut self) -> &mut Da {
+        &mut self.da
+    }
+
+    /// Reboots normally.
+    pub fn reboot(mut self, ctx: &Ctx) {
+        match self.da.reboot() {
+            Ok(()) => ctx.ok(tr!("device-rebooted")),
+            Err(e) => ctx.warn(tr!("device-reboot-failed", &format!("{e:#}"))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Backup ---
+
+/// One backup/<time>/ folder.
+#[derive(Clone)]
+pub struct Backup {
+    pub dir: PathBuf,
+    pub name: String,
+    /// GPT from EFI_part.img (stock table).
+    pub gpt: Gpt,
+    pub sums: BTreeMap<String, String>,
+    pub info: BTreeMap<String, String>,
+}
+
+impl Backup {
+    pub fn load(dir: &Path) -> Option<Backup> {
+        let mut f = File::open(dir.join("EFI_part.img")).ok()?;
+        let mut head = vec![0u8; 34 * 512];
+        f.read_exact(&mut head).ok()?;
+        let gpt = Gpt::parse(&head).ok()?;
+        let sums = hash::read_sums(&dir.join("SHA256SUMS")).unwrap_or_default();
+        let info = std::fs::read_to_string(dir.join("info.txt")).map(|t| fmt::kv_parse(&t)).unwrap_or_default();
+        Some(Backup { dir: dir.to_path_buf(), name: dir.file_name()?.to_string_lossy().into_owned(), gpt, sums, info })
+    }
+
+    /// All backups, sorted by name (time).
+    pub fn all() -> Vec<Backup> {
+        let mut v: Vec<Backup> = std::fs::read_dir(&paths::get().backup)
+            .map(|rd| rd.flatten().filter(|e| e.path().is_dir()).filter_map(|e| Backup::load(&e.path())).collect())
+            .unwrap_or_default();
+        for b in v.iter_mut() {
+            b.fill_info();
+        }
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
+    /// Fills stock info once for a complete old-format backup (no info.txt); images untouched.
+    fn fill_info(&mut self) {
+        if !self.info.is_empty() || !self.complete() {
+            return;
+        }
+        let Ok(v) = vendor_info(&self.file("super.img"), &paths::get().work) else { return };
+        let info: Vec<(&str, String)> = vec![
+            ("created", "-".into()),
+            ("disk_guid", self.gpt.guid_string()),
+            ("userdata", if self.userdata_included() { "yes".into() } else { "skipped".into() }),
+            ("stock_build", v.build),
+            ("vendor_device", v.device),
+            ("vendor_sepolicy", v.sepolicy),
+            ("stock_super", if v.stock_layout { "yes".into() } else { "no".into() }),
+        ];
+        if std::fs::write(self.file("info.txt"), fmt::kv_write(&info)).is_ok() {
+            self.info = info.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        }
+    }
+
+    pub fn userdata_included(&self) -> bool {
+        self.sums.contains_key("userdata.img")
+    }
+
+    /// All required images are listed in SHA256SUMS.
+    pub fn complete(&self) -> bool {
+        let skip_ud = self.info.get("userdata").is_some_and(|v| v == "skipped");
+        ["EFI_part.img", "gpt_tail.img"].iter().all(|f| self.sums.contains_key(*f))
+            && self.gpt.parts.iter().all(|p| (skip_ud && p.name == "userdata") || self.sums.contains_key(&format!("{}.img", p.name)))
+    }
+
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    /// Whether super is stock (true if unknown, i.e. no info).
+    pub fn stock(&self) -> bool {
+        self.info.get("stock_super").is_none_or(|v| v == "yes")
+    }
+
+    pub fn summary(&self) -> String {
+        let build = self.info.get("stock_build").cloned().unwrap_or_else(|| "?".into());
+        let ud = if self.userdata_included() { tr!("backup-with-userdata") } else { tr!("backup-without-userdata") };
+        tr!("backup-summary", &self.name, &build, ud)
+    }
+
+    /// Checks files against SHA256SUMS.
+    pub fn verify(&self, ctx: &Ctx, files: &[&str]) -> Result<()> {
+        for f in files {
+            let want = self.sums.get(*f).with_context(|| tr!("backup-missing-file", f, &self.name))?;
+            let p = self.file(f);
+            let size = std::fs::metadata(&p).with_context(|| tr!("backup-missing-file", f, &self.name))?.len();
+            let label = tr!("backup-verifying", f);
+            let got = hash::sha256_file(&p, &mut |d| {
+                ctx.progress(&label, d, size);
+                ctx.check()
+            })?;
+            if &got != want {
+                bail!(tr!("backup-damaged", f, &self.name));
+            }
+        }
+        ctx.progress_clear();
+        ctx.ok(tr!("backup-verified", &self.name));
+        Ok(())
+    }
+
+    /// Partition (start, count) from the backup GPT.
+    pub fn part(&self, name: &str) -> Result<(u64, u64)> {
+        self.gpt.part(name).map(|p| (p.start, p.count)).with_context(|| format!("no partition {name} in the backup GPT"))
+    }
+
+    /// The partition name present in this backup for a base name: `base`, else the A/B slot form `base_a`.
+    pub fn slot(&self, base: &str) -> String {
+        if self.gpt.part(base).is_some() { base.to_string() } else { format!("{base}_a") }
+    }
+
+    /// Stock primary GPT (first 34 sectors of EFI_part).
+    pub fn primary_gpt(&self) -> Result<Vec<u8>> {
+        let mut f = File::open(self.file("EFI_part.img"))?;
+        let mut b = vec![0u8; (gpt::PRIMARY_SECTORS * 512) as usize];
+        f.read_exact(&mut b)?;
+        Ok(b)
+    }
+}
+
+/// This device's backups (same disk GUID and layout family): (latest complete, latest incomplete).
+pub fn backups_for(dev: &Gpt) -> (Option<Backup>, Option<Backup>) {
+    let mine: Vec<Backup> = Backup::all().into_iter().filter(|b| dev.same_family(&b.gpt).is_ok()).collect();
+    let complete = mine.iter().rev().find(|b| b.complete()).cloned();
+    let partial = mine.iter().rev().find(|b| !b.complete()).cloned();
+    (complete, partial)
+}
+
+/// Stock super vendor info: (ro.product.vendor.device, build number, SELinux version).
+pub struct VendorInfo {
+    pub device: String,
+    pub build: String,
+    pub sepolicy: String,
+    /// Whether this is the stock layout with product/system_ext.
+    pub stock_layout: bool,
+}
+
+pub fn vendor_info(super_img: &Path, work: &Path) -> Result<VendorInfo> {
+    let md = lp::Metadata::read(&mut File::open(super_img)?)?;
+    let v = md.part("vendor").context("super has no vendor partition")?;
+    std::fs::create_dir_all(work)?;
+    let vp = work.join("vendor-probe.img");
+    lp::extract(super_img, v, &vp, &mut |_, _| Ok(()))?;
+    let r = (|| {
+        let mut fs = ext4::Ext4::open(File::open(&vp)?)?;
+        let props = fs.read_file("/build.prop")?;
+        let sep = fs.read_file("/etc/selinux/plat_sepolicy_vers.txt").unwrap_or_default();
+        Ok(VendorInfo {
+            device: ext4::prop(&props, "ro.product.vendor.device").unwrap_or_default(),
+            build: ext4::prop(&props, "ro.vendor.build.version.incremental").unwrap_or_default(),
+            sepolicy: String::from_utf8_lossy(&sep).trim().to_string(),
+            stock_layout: md.part("product").is_some() || md.part("system_ext").is_some(),
+        })
+    })();
+    let _ = std::fs::remove_file(&vp);
+    r
+}
+
+/// Whether any 1 MiB block is all 0xCC (what the stock Loader returns instead of real data).
+struct DumpCheck {
+    h: Sha256,
+    block: Vec<u8>,
+    cc_blocks: u64,
+}
+
+impl DumpCheck {
+    fn new() -> Self {
+        DumpCheck { h: Sha256::new(), block: Vec::with_capacity(1 << 20), cc_blocks: 0 }
+    }
+    fn feed(&mut self, mut b: &[u8]) {
+        self.h.update(b);
+        while !b.is_empty() {
+            let take = ((1 << 20) - self.block.len()).min(b.len());
+            self.block.extend_from_slice(&b[..take]);
+            b = &b[take..];
+            if self.block.len() == 1 << 20 {
+                self.flush_block();
+            }
+        }
+    }
+    fn flush_block(&mut self) {
+        if !self.block.is_empty() && self.block.iter().all(|&x| x == 0xcc) {
+            self.cc_blocks += 1;
+        }
+        self.block.clear();
+    }
+}
+
+/// Full eMMC backup (never writes to the device). With `resume`, skips verified files.
+/// Dumps a whole eMMC boot region (boot1/boot2) to `<name>.img`, resuming if already hashed.
+fn dump_region(
+    ctx: &Ctx,
+    s: &mut Session,
+    dir: &Path,
+    done: &mut BTreeMap<String, String>,
+    progress_file: &Path,
+    name: &str,
+    region: Region,
+) -> Result<()> {
+    let count = s.da().region_sectors(region);
+    if count == 0 {
+        return Ok(());
+    }
+    let file = format!("{name}.img");
+    let path = dir.join(&file);
+    if done.contains_key(&file) && std::fs::metadata(&path).ok().map(|m| m.len()) == Some(count * 512) {
+        ctx.ok(tr!("backup-skip-done", name));
+        return Ok(());
+    }
+    ctx.head(tr!("backup-reading", name, "0x0", &fmt::bytes(count * 512)));
+    let part = dir.join(format!("{file}.part"));
+    let mut w = std::io::BufWriter::new(File::create(&part)?);
+    let mut h = Sha256::new();
+    let label = tr!("backup-progress", name);
+    let total = count * 512;
+    let mut off = 0u64;
+    s.da().read(region, 0, count, &mut |b| {
+        h.update(b);
+        w.write_all(b)?;
+        off += b.len() as u64;
+        ctx.progress(&label, off, total);
+        Ok(())
+    })?;
+    ctx.progress_clear();
+    w.flush()?;
+    drop(w);
+    let hx = hash::hex(&h.finalize());
+    std::fs::rename(&part, &path)?;
+    let mut pf = std::fs::OpenOptions::new().create(true).append(true).open(progress_file)?;
+    writeln!(pf, "{file}\t{hx}")?;
+    done.insert(file, hx);
+    ctx.ok(tr!("backup-part-ok", name, ""));
+    Ok(())
+}
+
+pub fn run_backup(ctx: &Ctx, s: &mut Session, include_userdata: bool, resume: Option<Backup>) -> Result<Backup> {
+    let p = paths::get();
+    let dir = match &resume {
+        Some(b) => b.dir.clone(),
+        None => p.backup.join(fmt::stamp()),
+    };
+    std::fs::create_dir_all(&dir)?;
+    paths::private_dir(&dir);
+    ctx.head(tr!("backup-dir", &p.rel(&dir)));
+    let progress_file = dir.join("progress.tsv");
+    let mut done: BTreeMap<String, String> = std::fs::read_to_string(&progress_file)
+        .map(|t| t.lines().filter_map(|l| l.split_once('\t')).map(|(a, b)| (a.to_string(), b.to_string())).collect())
+        .unwrap_or_default();
+    // Also resumes the old format (incomplete, SHA256SUMS only).
+    if let Some(b) = &resume {
+        for (k, v) in &b.sums {
+            done.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+
+    // 1) GPT + idbloader area (LBA 0 to 0x1FFF, 4 MiB)
+    let mut dump = |ctx: &Ctx, s: &mut Session, name: &str, start: u64, count: u64| -> Result<String> {
+        let file = format!("{name}.img");
+        let path = dir.join(&file);
+        if let Some(h) = done.get(&file)
+            && std::fs::metadata(&path).ok().map(|m| m.len()) == Some(count * 512)
+        {
+            ctx.ok(tr!("backup-skip-done", name));
+            return Ok(h.clone());
+        }
+        for attempt in 1..=2 {
+            ctx.check()?;
+            ctx.head(tr!("backup-reading", name, &format!("{start:#x}"), &fmt::bytes(count * 512)));
+            let part = dir.join(format!("{file}.part"));
+            let mut w = std::io::BufWriter::new(File::create(&part)?);
+            let mut chk = DumpCheck::new();
+            let t0 = Instant::now();
+            let r = s.read_range(ctx, &tr!("backup-progress", name), start, count, &mut |b| {
+                chk.feed(b);
+                w.write_all(b)?;
+                Ok(())
+            });
+            chk.flush_block();
+            w.flush()?;
+            drop(w);
+            if let Err(e) = r {
+                ctx.warn(tr!("backup-read-retry", name, &attempt.to_string(), &format!("{e:#}")));
+                continue;
+            }
+            if chk.cc_blocks > 0 {
+                ctx.warn(tr!("backup-cc", name, &chk.cc_blocks.to_string()));
+                continue;
+            }
+            let h = hash::hex(&chk.h.finalize());
+            std::fs::rename(&part, &path)?;
+            let rate = (count * 512) as f64 / t0.elapsed().as_secs_f64().max(0.001);
+            ctx.ok(tr!("backup-part-ok", name, &format!("{}/s", fmt::bytes(rate as u64))));
+            let mut pf = std::fs::OpenOptions::new().create(true).append(true).open(&progress_file)?;
+            writeln!(pf, "{file}\t{h}")?;
+            done.insert(file, h.clone());
+            return Ok(h);
+        }
+        bail!(tr!("backup-part-failed", name))
+    };
+
+    dump(ctx, s, "EFI_part", 0, 8192)?;
+    let mut efi = vec![0u8; 34 * 512];
+    File::open(dir.join("EFI_part.img"))?.read_exact(&mut efi)?;
+    let g = Gpt::parse(&efi).context(tr!("device-gpt-invalid"))?;
+    std::fs::write(dir.join("partitions.tsv"), g.tsv())?;
+    std::fs::write(dir.join("partitions.txt"), g.table())?;
+    // The partition table is read from the device, not compared to a fixed layout (this device has none pinned).
+    ctx.info(tr!("backup-layout-read", &g.parts.len().to_string()));
+    ctx.detail(g.table());
+
+    // 2) Partitions
+    for part in &g.parts {
+        if part.name == "userdata" && !include_userdata {
+            ctx.info(tr!("backup-skip-userdata"));
+            continue;
+        }
+        dump(ctx, s, &part.name, part.start, part.count)?;
+    }
+    // 3) After the last partition to disk end (includes the backup GPT)
+    let (ts, tc) = g.tail_range();
+    dump(ctx, s, "gpt_tail", ts, tc)?;
+    // 4) eMMC boot regions (not part of the USER GPT; small, always included).
+    dump_region(ctx, s, &dir, &mut done, &progress_file, "boot1", Region::Boot1)?;
+    dump_region(ctx, s, &dir, &mut done, &progress_file, "boot2", Region::Boot2)?;
+
+    // 5) Stock info
+    let mut info: Vec<(&str, String)> = vec![
+        ("created", fmt::now()),
+        ("tool", format!("npc-lineageos {}", env!("CARGO_PKG_VERSION"))),
+        ("disk_guid", g.guid_string()),
+        ("emmc_cid", hash::hex(&s.cid)),
+        ("userdata", if include_userdata { "yes".into() } else { "skipped".into() }),
+    ];
+    match vendor_info(&dir.join("super.img"), &p.work) {
+        Ok(v) => {
+            ctx.ok(tr!("backup-vendor", &v.device, &v.build));
+            if !v.stock_layout {
+                ctx.warn(tr!("backup-not-stock"));
+            }
+            info.push(("stock_build", v.build));
+            info.push(("vendor_device", v.device));
+            info.push(("vendor_sepolicy", v.sepolicy));
+            info.push(("stock_super", if v.stock_layout { "yes".into() } else { "no".into() }));
+        }
+        Err(e) => {
+            ctx.warn(tr!("backup-vendor-unknown", &format!("{e:#}")));
+            info.push(("stock_super", "no".into()));
+        }
+    }
+    std::fs::write(dir.join("info.txt"), fmt::kv_write(&info))?;
+    hash::write_sums(&dir.join("SHA256SUMS"), &done)?;
+    let _ = std::fs::remove_file(&progress_file);
+    let b = Backup::load(&dir).ok_or_else(|| anyhow!("backup unreadable"))?;
+    if !b.complete() {
+        bail!(tr!("backup-incomplete", &b.name));
+    }
+    ctx.ok(tr!("backup-complete", &p.rel(&dir)));
+    ctx.info(tr!("backup-keep-safe"));
+    Ok(b)
+}
+
+/// Ensures a complete backup of this device (reuses one or creates it).
+pub fn ensure_backup(ctx: &Ctx, s: &mut Session) -> Result<Backup> {
+    let (complete, partial) = backups_for(&s.gpt);
+    if let Some(b) = complete {
+        ctx.ok(tr!("backup-found", &b.summary()));
+        return Ok(b);
+    }
+    let resume = match partial {
+        Some(b) if ctx.yes_no(tr!("backup-resume-ask", &b.name), true)? => Some(b),
+        _ => None,
+    };
+    let need = 4u64 << 30;
+    if let Some(free) = host::free_space(&paths::get().backup)
+        && free < need
+    {
+        ctx.warn(tr!("space-low", &fmt::bytes(free)));
+    }
+    let include = match &resume {
+        Some(b) => b.info.get("userdata").is_none_or(|v| v != "skipped") && b.sums.contains_key("userdata.img"),
+        None => ctx.yes_no(tr!("backup-userdata-ask"), false)?,
+    };
+    run_backup(ctx, s, include, resume)
+}
+
+/// Picks one of this device's backups (asks if several).
+pub fn pick_backup(ctx: &Ctx, dev: &Gpt) -> Result<Backup> {
+    let mine: Vec<Backup> = Backup::all().into_iter().rev().filter(|b| b.complete() && dev.same_family(&b.gpt).is_ok()).collect();
+    match mine.len() {
+        0 => bail!(tr!("restore-no-backup")),
+        1 => Ok(mine.into_iter().next().unwrap()),
+        _ => {
+            let opts = mine.iter().map(|b| b.summary()).collect();
+            let i = ctx.choice(tr!("restore-pick"), opts)?.ok_or(crate::ui::Cancelled)?;
+            Ok(mine[i].clone())
+        }
+    }
+}
+
+// --------------------------------------------------------------- Restore ---
+
+/// Restores stock from a backup; every write is read back and compared.
+pub fn run_restore(ctx: &Ctx, s: &mut Session, bk: &Backup) -> Result<()> {
+    if let Err(why) = s.gpt.same_family(&bk.gpt) {
+        bail!("{} ({why})", tr!("restore-wrong-device"));
+    }
+    let full = ctx
+        .choice(tr!("restore-set-ask"), vec![tr!("restore-set-default").into(), tr!("restore-set-full").into()])?
+        .ok_or(crate::ui::Cancelled)?
+        == 1;
+    let restore_ud = bk.userdata_included() && ctx.yes_no(tr!("restore-userdata-ask"), false)?;
+    let mut set: Vec<String> = if full {
+        bk.gpt.parts.iter().map(|p| p.name.clone()).filter(|n| n != "userdata").collect()
+    } else {
+        ["super", "boot", "recovery", "vbmeta", "dtbo", "misc", "metadata", "security"].map(String::from).to_vec()
+    };
+    if restore_ud {
+        set.push("userdata".into());
+    }
+    let mut files: Vec<String> = vec!["EFI_part.img".into(), "gpt_tail.img".into()];
+    files.extend(set.iter().map(|n| format!("{n}.img")));
+    ctx.head(tr!("restore-checking"));
+    bk.verify(ctx, &files.iter().map(String::as_str).collect::<Vec<_>>())?;
+
+    ctx.info(tr!("restore-plan", &bk.name, &set.join(", ")));
+    if !restore_ud {
+        ctx.info(tr!("restore-wipe-userdata"));
+    }
+    if !ctx.confirm_word(tr!("restore-confirm"), "RESTORE")? {
+        return Err(crate::ui::Cancelled.into());
+    }
+    // GPT first (backup GPT, then primary, so one copy stays consistent if interrupted).
+    let (ts, _) = bk.gpt.tail_range();
+    s.write_verify(ctx, "gpt_backup", ts, Src::File(&bk.file("gpt_tail.img")))?;
+    if full {
+        s.write_verify(ctx, "EFI_part", 0, Src::File(&bk.file("EFI_part.img")))?;
+    } else {
+        s.write_verify(ctx, "gpt_primary", 0, Src::Bytes(&bk.primary_gpt()?))?;
+    }
+    for n in &set {
+        let (start, _) = bk.part(n)?;
+        s.write_verify(ctx, n, start, Src::File(&bk.file(&format!("{n}.img"))))?;
+    }
+    if !restore_ud {
+        let (start, _) = bk.part("userdata")?;
+        s.write_verify(ctx, "userdata", start, Src::Zeros(64 * 2048))?;
+    }
+    s.reload_gpt()?;
+    ctx.ok(tr!("restore-done"));
+    Ok(())
+}
+
+// -------------------------------------------------- Device between steps ---
+
+/// Connection kept between steps; steps that need it connect first if necessary.
+#[derive(Default)]
+pub struct Device {
+    s: Option<Session>,
+}
+
+impl Device {
+    pub fn connected(&self) -> bool {
+        self.s.is_some()
+    }
+
+    /// Connect step: always reconnects (fine if a RAM Loader is already running).
+    pub fn connect(&mut self, ctx: &Ctx) -> Result<&mut Session> {
+        self.s = None;
+        self.s = Some(connect(ctx)?);
+        Ok(self.s.as_mut().unwrap())
+    }
+
+    /// Runs f on the connected device, connecting first if needed.
+    /// On a device error the state is unknown, so the connection is dropped (the next step reconnects).
+    pub fn with<R>(&mut self, ctx: &Ctx, f: impl FnOnce(&mut Session) -> Result<R>) -> Result<R> {
+        if self.s.is_none() {
+            ctx.info(tr!("ui-auto-connect"));
+            self.s = Some(connect(ctx)?);
+        }
+        let r = f(self.s.as_mut().unwrap());
+        if r.as_ref().is_err_and(|e| !e.is::<crate::ui::Cancelled>()) {
+            self.s = None;
+        }
+        r
+    }
+
+    /// Reboots and ends the connection.
+    pub fn reboot(&mut self, ctx: &Ctx) {
+        if let Some(s) = self.s.take() {
+            s.reboot(ctx);
+        }
+    }
+
+    /// GPT of the connected device (None if not connected).
+    pub fn gpt(&self) -> Option<&Gpt> {
+        self.s.as_ref().map(|s| &s.gpt)
+    }
+}
+
+/// Backups selectable without a device: the connected device's if any, else all complete ones (asks if several).
+pub fn choose_backup(ctx: &Ctx, dev: Option<&Gpt>, stock_only: bool) -> Result<Backup> {
+    let mut v: Vec<Backup> = Backup::all()
+        .into_iter()
+        .rev()
+        .filter(|b| b.complete() && (!stock_only || b.stock()) && dev.is_none_or(|g| g.same_family(&b.gpt).is_ok()))
+        .collect();
+    match v.len() {
+        0 => bail!(tr!("ui-need-backup")),
+        1 => Ok(v.remove(0)),
+        _ => {
+            let opts = v.iter().map(|b| b.summary()).collect();
+            let i = ctx.choice(tr!("restore-pick"), opts)?.ok_or(crate::ui::Cancelled)?;
+            Ok(v.remove(i))
+        }
+    }
+}
