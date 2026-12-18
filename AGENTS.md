@@ -10,8 +10,7 @@ The run log is plain terminal output (scrollback); questions appear in place as 
 (`[x]` list, digit = toggle, Enter = confirm) or text input (+Enter). There is no separate documentation —
 **the on-screen text (src/i18n/ko.ftl) is the entire explanation**.
 
-This repository also holds the **LED control app** for the device's card-reader indicator LEDs (`app/`, Kotlin) and the Magisk module
-that runs its root daemon from boot (`data/modules/npc-led`).
+This repository also holds the **LED control app** for the device's card-reader indicator LEDs (`app/`, Kotlin).
 
 ## Relationship to prior art (read before touching anything)
 
@@ -29,14 +28,14 @@ Cargo.toml        single package (npc-connect: lib + executable npc-lineageos)
 src/main.rs       the procedure (step/tool list, install flow flash). Everything else is a lib (src/lib.rs) module
 src/build/        mod.rs(GSI/image building, 7z extraction, RECIPE) magisk.rs(inject Magisk on the PC) github.rs(fetch latest release, verify digest)
                   modules.rs(built-in module zips) microg.rs(microG module) apps.rs(selectable apps: Shizuku Next) fstab.rs(fstab rules)
-                  Extra in mod.rs = list of modules/apps chosen at build time
+                  Extra in mod.rs = list of modules/apps chosen at build time (microG, Shizuku Next, the LED app)
 src/device/       mod.rs(connect, Session read/write + write_verify, backup, restore, Device = keeps the connection between steps,
                   choose_backup) usb.rs(nusb, mode detection from USB IDs only) unlock.rs(seccfg: parse, one pinned write, read-back)
                   mtk/brom.rs(BootROM: handshake, registers, hwcode, SEND_DA/JUMP_DA) mtk/da.rs(XFlash DA: eMMC regions, read/write, CID)
                   mtk/preloader.rs(preloader handshake, crash into BROM) diag.rs(boot diagnostics, read-only)
 src/format/       gpt.rs(read, grow/resize, same-disk check) lp.rs(super, liblp read/write = lpunpack/lpmake)
                   ext4.rs(read-only + "overwrite a file of the same size", replaces debugfs) bootimg.rs(boot.img v0-4, newc cpio, gzip/lz4)
-                  avb.rs(vbmeta create/sign(SHA256_RSA4096)/parse, replaces avbtool) sparse.rs(Android sparse image expand)
+                  avb.rs(vbmeta create/sign(SHA256_RSA4096)/parse, replaces avbtool)
 src/ui.rs         screen runtime (numbered menu, crossterm): App<S>{steps, tools} → Step::run(&Ctx, &mut S) on a thread. Ctx = log, progress, questions, panel, suspend.
                   S (app state) holds results between steps (connected device, backup, build …). headless() is for tests
 src/i18n.rs       key = value language files, Korean built in, tr!() macro
@@ -45,9 +44,11 @@ src/download.rs   downloads with pinned SHA-256 (resumable), only into downloads
 src/pins.rs       device constants (USB IDs, DA/payload downloads, MT6768 hwcode, seccfg size)
 src/paths.rs host.rs fmt.rs hash.rs   folder layout, host (USB permissions, drivers, free space), display formatting, SHA-256
 data/magisk/      npc.rc, npc-boot.sh, npc-hide.sh (boot scripts placed in ramdisk overlay.d, embedded in the binary)
-data/modules/     npc-led (LED daemon as a Magisk module), further selectable modules (written by us, embedded in the binary)
-app/              LED control app (Kotlin, Gradle): LED service, Tasker-facing broadcast intents, optional local webhook server
-tests/            i18n_keys.rs(ko.ftl format, missing keys, unused keys) and format round-trip tests
+data/modules/     selectable Magisk modules written by us, embedded in the binary. Empty for now: the Toss Front's audio and
+                  backlight fixes were specific to that hardware
+app/              LED control app (Kotlin, Gradle): LED access, Tasker-facing broadcast intents, optional local webhook server.
+                  Built separately; the installer includes downloads/npc-led.apk or app/build/outputs/apk/... when present
+tests/            i18n_keys.rs(ko.ftl format, missing keys, unused keys); unit tests live next to the code they cover
 src/terminal.rs   when opened without a terminal (double-click in a file manager), relaunch in the default terminal; on error exit keep the window until Enter
 .github/workflows/release.yml  only on push to main: checks + Linux (static musl) and Windows builds + Release v<version> (once per version)
 ```
@@ -91,8 +92,10 @@ must be read from the device during the first connect/backup run, and anything w
 - Card reader: NC1-KIC, firmware XR0012, on `/dev/ttyS1` (115200 8N1 raw). The LED app does not talk to the reader; reader facts stay in SPEC.md.
 - LEDs: nine Linux LED-class channels under `/sys/class/leds` — `red`, `green`, `blue` and the `_ic` / `_msr` variants
   (front indicator, IC card slot, MSR slot), each with `brightness` (0…`max_brightness`, write) and `max_brightness` (read).
-  An unprivileged app cannot write them, so the app talks to a root daemon; on a Magisk build that daemon is started by the
-  `npc-led` module at boot (the prior art's helper died on every reboot).
+  An unprivileged app cannot write them. The prior art solved this with a root daemon on an abstract socket that had to be
+  restarted by hand after every boot; we do not need one. The Magisk build pre-grants root to installed apps (the same
+  mechanism Shizuku Next uses, `build/apps.rs` `root=1`), so the app keeps **one long-lived root shell** and writes the sysfs
+  nodes itself — no daemon, no socket, no extra module, and a boot receiver is enough to come back after a reboot.
 
 ## Principles (user decisions)
 
