@@ -124,6 +124,13 @@ pub struct Usb {
     timeout: Duration,
     /// Bytes read from the device but not yet consumed (bulk reads come in packet-sized pieces).
     pending: Vec<u8>,
+    /// Data interface number claimed (carries the bulk pair).
+    iface_num: u8,
+    /// CDC Communications interface, claimed so line-coding/control-line requests reach it; None if the device has
+    /// no separate control interface (then control requests go to the data interface). The u8 is its wIndex.
+    comm: Option<(nusb::Interface, u8)>,
+    /// Human-readable interface/endpoint layout, for diagnostics when a transfer fails.
+    desc: String,
 }
 
 impl Usb {
@@ -138,9 +145,35 @@ impl Usb {
         };
         let dev = info.open().wait().map_err(map_open)?;
         // CDC-ACM: the data interface carries the bulk pair; take the first interface that has both.
+        // Record the whole layout so a later failure can report what the device actually offered.
         let mut found = None;
+        let mut comm_num = None;
+        let mut desc = String::new();
+        const CDC_COMM: u8 = 0x02; // CDC Communications interface class (carries SET_LINE_CODING etc.).
         for config in dev.configurations() {
             for alt in config.interface_alt_settings() {
+                use std::fmt::Write;
+                let _ = write!(
+                    desc,
+                    "if{}.{} cls={:#04x}/{:#04x} [",
+                    alt.interface_number(),
+                    alt.alternate_setting(),
+                    alt.class(),
+                    alt.subclass()
+                );
+                for e in alt.endpoints() {
+                    let t = match e.transfer_type() {
+                        nusb::descriptors::TransferType::Bulk => "bulk",
+                        nusb::descriptors::TransferType::Interrupt => "int",
+                        nusb::descriptors::TransferType::Isochronous => "iso",
+                        nusb::descriptors::TransferType::Control => "ctrl",
+                    };
+                    let _ = write!(desc, "{:#04x}:{t} ", e.address());
+                }
+                desc.push_str("] ");
+                if alt.class() == CDC_COMM && comm_num.is_none() {
+                    comm_num = Some(alt.interface_number());
+                }
                 let ep = |dir| alt.endpoints().find(|e| e.direction() == dir && e.transfer_type() == nusb::descriptors::TransferType::Bulk);
                 if let (Some(i), Some(o)) = (ep(nusb::transfer::Direction::In), ep(nusb::transfer::Direction::Out))
                     && found.is_none()
@@ -150,10 +183,24 @@ impl Usb {
             }
         }
         let (num, ia, oa) = found.ok_or_else(|| OpenError::Other("no bulk endpoints".into()))?;
-        let iface = dev.claim_interface(num).wait().map_err(map_open)?;
+        // Linux binds cdc_acm to these interfaces (preloader and BootROM are CDC-ACM), so a plain claim fails as busy.
+        // Detaching is Linux-only in nusb; elsewhere this is a plain claim.
+        let iface = dev.detach_and_claim_interface(num).wait().map_err(map_open)?;
         let ep_in = iface.endpoint::<Bulk, In>(ia).map_err(map_open)?;
         let ep_out = iface.endpoint::<Bulk, Out>(oa).map_err(map_open)?;
-        Ok(Usb { iface, ep_in, ep_out, mode, timeout: Duration::from_secs(10), pending: Vec::new() })
+        // Claim the separate CDC control interface too, so line coding / DTR-RTS reach it. A split CDC device opens
+        // its data pipe only once the control line is set; without this the first bulk write is rejected.
+        let comm = match comm_num {
+            Some(cn) if cn != num => dev.detach_and_claim_interface(cn).wait().ok().map(|i| (i, cn)),
+            _ => None,
+        };
+        Ok(Usb { iface, ep_in, ep_out, mode, timeout: Duration::from_secs(10), pending: Vec::new(), iface_num: num, comm, desc })
+    }
+
+    /// Interface/endpoint layout and the claimed interface number, for diagnostics.
+    pub fn descriptor(&self) -> String {
+        let cn = self.comm.as_ref().map_or_else(|| "-".to_string(), |(_, n)| n.to_string());
+        format!("data if{}, comm if{} | {}", self.iface_num, cn, self.desc.trim_end())
     }
 
     pub fn set_timeout(&mut self, t: Duration) {
@@ -216,26 +263,34 @@ impl Usb {
         Ok(())
     }
 
-    /// CDC SET_LINE_CODING + SET_CONTROL_LINE_STATE, for the preloader's serial-side requests.
-    pub fn set_line_coding(&mut self, baud: u32, rts_dtr: bool) -> Result<()> {
+    /// CDC SET_LINE_CODING + SET_CONTROL_LINE_STATE. The preloader is a CDC-ACM port and ignores bulk traffic until
+    /// the line is configured, so this runs before the first byte is written to it (921600 8N1, RTS asserted).
+    /// `rts` sets RTS only; DTR stays low.
+    pub fn set_line_coding(&mut self, baud: u32, rts: bool) -> Result<()> {
         let mut d = [0u8; 7];
         d[..4].copy_from_slice(&baud.to_le_bytes());
         d[4] = 0; // 1 stop bit
         d[5] = 0; // no parity
         d[6] = 8; // data bits
+        // CDC control requests go to the Communications interface when the device has one, else the data interface.
+        let (iface, idx) = match &self.comm {
+            Some((i, n)) => (i, *n as u16),
+            None => (&self.iface, self.iface_num as u16),
+        };
         let req =
-            ControlOut { control_type: ControlType::Class, recipient: Recipient::Interface, request: 0x20, value: 0, index: 0, data: &d };
-        self.iface.control_out(req, self.timeout).wait().context("set line coding")?;
-        let bits = if rts_dtr { 0x03 } else { 0x00 };
+            ControlOut { control_type: ControlType::Class, recipient: Recipient::Interface, request: 0x20, value: 0, index: idx, data: &d };
+        iface.control_out(req, self.timeout).wait().context("set line coding")?;
+        // bit0 = DTR, bit1 = RTS.
+        let bits = if rts { 0x02 } else { 0x00 };
         let req = ControlOut {
             control_type: ControlType::Class,
             recipient: Recipient::Interface,
             request: 0x22,
             value: bits,
-            index: 0,
+            index: idx,
             data: &[],
         };
-        self.iface.control_out(req, self.timeout).wait().context("set control line state")?;
+        iface.control_out(req, self.timeout).wait().context("set control line state")?;
         Ok(())
     }
 }

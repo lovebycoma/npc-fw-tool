@@ -16,6 +16,13 @@ const CMD_READ32: u8 = 0xd1;
 const CMD_WRITE32: u8 = 0xd4;
 const CMD_SEND_DA: u8 = 0xd7;
 const CMD_JUMP_DA: u8 = 0xd5;
+const CMD_GET_TARGET_CONFIG: u8 = 0xd8;
+
+/// Target-config (security) bits from GET_TARGET_CONFIG. On a secure part, memory WRITE and JUMP are auth-gated
+/// until a bypass payload runs, so a raw watchdog write32 is refused (status != 0) before then.
+pub const TGT_SBC: u32 = 0x1; // secure boot
+pub const TGT_SLA: u32 = 0x2; // serial link authentication
+pub const TGT_DAA: u32 = 0x4; // download agent authentication
 
 /// The upstream batched handshake bytes; each is answered by its bitwise complement.
 const HANDSHAKE: [u8; 4] = [0xa0, 0x0a, 0x50, 0x05];
@@ -70,6 +77,15 @@ pub fn hw_code(usb: &mut Usb) -> Result<u16> {
     let b = usb.read_exact(4)?;
     // Answer is hwcode (2 bytes) then a status-like field; take the first word.
     Ok(u16::from_be_bytes([b[0], b[1]]))
+}
+
+/// GET_TARGET_CONFIG: the 32-bit security configuration word (secure-boot / SLA / DAA / memory-auth bits).
+pub fn get_target_config(usb: &mut Usb) -> Result<u32> {
+    cmd(usb, CMD_GET_TARGET_CONFIG)?;
+    let b = usb.read_exact(4)?;
+    let cfg = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    expect_ok(usb, "target config")?;
+    Ok(cfg)
 }
 
 pub fn hw_sw_ver(usb: &mut Usb) -> Result<(u16, u16, u16)> {
@@ -159,15 +175,18 @@ pub fn preloader_present(usb: &mut Usb) -> bool {
     magic == pins::PRELOADER_MAGIC
 }
 
-/// Convenience: full BootROM bring-up to the point just before the DA runs.
-pub fn init(usb: &mut Usb) -> Result<u16> {
+/// Convenience: BootROM handshake + hardware-code check. Returns the hardware code and the security config word.
+///
+/// The watchdog is NOT touched here: on a secure part write32 is auth-gated and refused until a bypass payload has
+/// run, so disabling the watchdog has to wait until after the payload (see `Da::start`).
+pub fn init(usb: &mut Usb) -> Result<(u16, u32)> {
     handshake(usb)?;
     let hw = hw_code(usb)?;
     if hw != pins::HWCODE {
         bail!("unexpected hardware code {hw:#06x} (expected {:#06x}) — wrong device?", pins::HWCODE);
     }
-    disable_watchdog(usb)?;
-    Ok(hw)
+    let cfg = get_target_config(usb).unwrap_or(0);
+    Ok((hw, cfg))
 }
 
 #[cfg(test)]

@@ -33,6 +33,8 @@
 - [ ] 램디스크 lz4-legacy, ext4 `shared_blocks`, super 가 끝에서 두 번째가 아닌 레이아웃 — 실제 기기에서 걸리면 지원 추가.
 - [ ] GPT/liblp/boot.img 왕복 테스트(가능하면 lpmake·mkbootimg 결과물과 바이트 비교).
 
+- [ ] Linux: cdc_acm 분리(`detach_and_claim_interface`), 임시 udev 규칙(권한·ModemManager 무시), sudo 입력 중 프리로더가 사라졌을 때 다시 기다리기 — 실제 기기에서 확인.
+
 ## LED 컨트롤 도구 (app/)
 
 - [ ] 실제 기기에서 앱 실행 확인 (로컬 `flutter build apk` 는 2026-12-18 통과, CI 빌드는 아직).

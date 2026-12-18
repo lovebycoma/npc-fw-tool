@@ -134,19 +134,30 @@ pub fn connect(ctx: &Ctx) -> Result<Session> {
             Mode::Preloader | Mode::Brom => {}
         }
         ctx.panel(None);
-        let mut usbdev = open(ctx, &mut asked)?;
+        let mut usbdev = match open(ctx, &mut asked) {
+            Ok(u) => u,
+            // The preloader stays only a few seconds (e.g. while the sudo password was typed): wait for it again.
+            Err(_) if usb::detect() == Mode::None => {
+                ctx.warn(tr!("usb-disappeared"));
+                shown = false;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if usbdev.mode == Mode::Preloader {
             // The preloader cannot load a DA, so hand control back to the BootROM and wait for it to re-enumerate.
             ctx.ok(tr!("device-found", tr!("device-preloader")));
             ctx.info(tr!("mtk-to-brom"));
-            mtk::preloader::drop_to_brom(&mut usbdev).context(tr!("mtk-to-brom-failed"))?;
+            mtk::preloader::drop_to_brom(ctx, &mut usbdev).context(tr!("mtk-to-brom-failed"))?;
             drop(usbdev);
             usbdev = wait_for_brom(ctx, &mut asked, 30)?;
         }
         ctx.ok(tr!("device-found", tr!("device-brom")));
-        // BootROM: handshake, confirm hardware code, disable the watchdog.
-        let hw = mtk::brom::init(&mut usbdev).context(tr!("mtk-brom-failed"))?;
+        // BootROM: handshake, confirm hardware code, read the security config (watchdog is left for after the payload).
+        let (hw, cfg) = mtk::brom::init(&mut usbdev).context(tr!("mtk-brom-failed"))?;
         ctx.detail(tr!("mtk-hwcode", &format!("{hw:#06x}")));
+        let secure = cfg & (mtk::brom::TGT_SBC | mtk::brom::TGT_SLA | mtk::brom::TGT_DAA);
+        ctx.detail(tr!("mtk-target-config", &format!("{cfg:#010x}"), &format!("{secure:#x}")));
         ctx.info(tr!("mtk-loading-da", pins::DA.name));
         let mut da = Da::start(usbdev, &payload, &da_img).context(tr!("mtk-da-failed"))?;
         let flash_sectors = da.region_sectors(Region::User);

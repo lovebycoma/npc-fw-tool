@@ -46,10 +46,11 @@ pub fn os_name() -> &'static str {
 pub const UDEV_RULE: &str = "/run/udev/rules.d/70-npc-mtk.rules";
 static RULE_ADDED: AtomicBool = AtomicBool::new(false);
 
-/// Shell command that adds the temporary rule (run via sudo).
+/// Shell command that adds the temporary rule (run via sudo). ID_MM_DEVICE_IGNORE keeps ModemManager from probing
+/// the CDC-ACM port with AT commands, which would break the preloader handshake.
 pub fn udev_add_script() -> String {
     format!(
-        "mkdir -p /run/udev/rules.d && printf '%s\\n' 'SUBSYSTEM==\"usb\", ATTRS{{idVendor}}==\"0e8d\", MODE=\"0666\"' > {UDEV_RULE} \
+        "mkdir -p /run/udev/rules.d && printf '%s\\n' 'SUBSYSTEMS==\"usb\", ATTRS{{idVendor}}==\"0e8d\", MODE=\"0666\", ENV{{ID_MM_DEVICE_IGNORE}}=\"1\"' > {UDEV_RULE} \
          && udevadm control --reload-rules && udevadm trigger --subsystem-match=usb --attr-match=idVendor=0e8d && udevadm settle"
     )
 }
