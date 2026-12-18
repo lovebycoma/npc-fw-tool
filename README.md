@@ -24,14 +24,14 @@ mtkclient, fastboot, adb, Python 같은 다른 도구는 필요 없습니다. �
 
 ## 단계
 
-| 단계 | 동작 | 기기 |
-| --- | --- | --- |
-| 1. 준비 | Download Agent 와 payload 를 받습니다. | 불필요 |
-| 2. 기기 연결 | 프리로더 → BootROM 으로 바꾸고 DA 를 RAM 에 올립니다. eMMC 에는 쓰지 않습니다. | 필요 |
-| 3. 백업 | eMMC 전체(USER + boot1·boot2)를 `backup/<시각>/`에 저장합니다. | 필요 |
-| 4. 잠금 해제 | seccfg 의 잠금 상태 기록 한 섹터만 고쳐 씁니다. 되돌릴 수 없습니다. | 필요 |
-| 5. 빌드 | 종류(Magisk / vanilla)를 고르고, GSI·Magisk 를 받아 백업의 순정 vendor 와 합쳐 `output/`에 만듭니다. | 불필요 |
-| 6. 설치 | `FLASH`를 입력하면 기기에 쓰고, 다시 읽어 확인한 뒤 재부팅합니다. | 필요 |
+| 단계 | 동작 |
+| --- | --- |
+| 1. 준비 | Download Agent 와 payload 를 받습니다. |
+| 2. 기기 연결 | 프리로더 → BootROM 으로 바꾸고 DA 를 RAM 에 올립니다. eMMC 에는 쓰지 않습니다. |
+| 3. 백업 | eMMC 전체(USER + boot1·boot2)를 `backup/<시각>/`에 저장합니다. |
+| 4. 잠금 해제 | seccfg 의 잠금 상태 기록 한 섹터만 고쳐 씁니다. 되돌릴 수 없습니다. |
+| 5. 빌드 | 종류(Magisk / vanilla)를 고르고, GSI·Magisk 를 받아 백업의 순정 vendor 와 합쳐 `output/`에 만듭니다. |
+| 6. 설치 | `FLASH`를 입력하면 기기에 쓰고, 다시 읽어 확인한 뒤 재부팅합니다. |
 
 ### 기기 연결
 
