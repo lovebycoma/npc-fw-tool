@@ -71,6 +71,10 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: android-actions/setup-android@v3
+        with:
+          # Install nothing here (the obsolete "tools" package in the default list fails);
+          # Gradle provisions the build-tools and platform the app needs on its own.
+          packages: ""
       # Same Flutter as app/.metadata and app/pubspec.lock were made with.
       - uses: subosito/flutter-action@v2
         with:
