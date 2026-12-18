@@ -2,7 +2,7 @@
 //!
 //! The BootROM answers single-byte commands followed by big-endian arguments, echoing each argument back.
 //! Status words are 2 bytes, big-endian, 0 = OK. This is the common MT67xx protocol; the stock preloader on this
-//! device needs the one-byte complement handshake (SPEC §3), which `handshake_preloader` does.
+//! device needs the one-byte complement handshake, which `handshake_preloader` does.
 
 use super::super::usb::Usb;
 use crate::pins;

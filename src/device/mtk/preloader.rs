@@ -2,7 +2,7 @@
 //!
 //! The device enumerates as the preloader (`0E8D:2000`) a short time after power is applied. To load a DA we need
 //! BootROM mode (`0E8D:0003`); the preloader hands over when its download protocol is poked in a way that makes it
-//! reset into the BootROM (SPEC §3: "entered by making the preloader fail", not by a key combo). After this the USB
+//! reset into the BootROM (not by a key combo). After this the USB
 //! device re-enumerates with the BROM product id.
 
 use super::super::usb::Usb;
@@ -24,7 +24,7 @@ pub fn drop_to_brom(usb: &mut Usb) -> Result<()> {
     Ok(())
 }
 
-/// Preloader → bootloader fastboot over CDC (documented in SPEC §3; **not used** by this tool, kept for reference).
+/// Preloader → bootloader fastboot over CDC (**not used** by this tool, kept for reference).
 ///
 /// Set 921600 8N1 + RTS, wait for a readiness token, send ASCII `FASTBOOT`, expect the reversed echo `TOOBTSAF`,
 /// then request disconnect and tolerate the pipe error. This is the only verified fastboot route on this device.

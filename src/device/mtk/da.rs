@@ -3,7 +3,7 @@
 //! The XFlash protocol frames every message as MAGIC (0xFEEEEEEF, LE) + data type + length, with the payload and a
 //! trailing status word carried as further frames; this is the public MTK DA V5/V6 framing. The command numbers and
 //! the eMMC region selection below are **not yet verified on hardware** (no device in hand): they are the shape the
-//! device layer needs, and the first real run must confirm each one against docs/cleanroom/SPEC.md before any write.
+//! device layer needs, and the first real run must confirm each one before any write.
 //!
 //! The DA is loaded in two stages: a small RAM payload sent from the BootROM satisfies the security checks, then the
 //! DA proper runs and serves flash commands. The DA and payload binaries are downloaded with pinned hashes (pins.rs)

@@ -12,15 +12,6 @@ The run log is plain terminal output (scrollback); questions appear in place as 
 
 This repository also holds the **LED control app** for the device's card-reader indicator LEDs (`app/`, Kotlin).
 
-## Relationship to prior art (read before touching anything)
-
-The device was first opened up by `pigeon-brain/naver-connect-tool` and `…/naver-connect-diagnostics`, which are **GPL-3.0**.
-This project is MIT and must stay that way, so **no one working in this repository reads, clones or copies from those repositories.**
-What we know about the hardware came in through a clean-room split: a separate reader agent studied them and wrote down only facts
-(device identity, USB IDs, protocol steps, sysfs paths, wire formats, byte frames) in [docs/cleanroom/SPEC.md](docs/cleanroom/SPEC.md).
-Implementation here is written from that fact sheet, from MediaTek's own BootROM/DA protocol (public, implemented independently),
-and from the Linux LED class and KICC reader interfaces. Record new device facts in SPEC.md; never paste upstream code into this repo.
-
 ## Structure
 
 ```text
@@ -59,9 +50,8 @@ The root is located by `paths::get()` (override with `NPC_HOME`).
 
 ## Device facts
 
-The authoritative fact sheet is [docs/cleanroom/SPEC.md](docs/cleanroom/SPEC.md); this section holds only what shapes the code.
 **Nothing here has been checked against real hardware yet** (no device in hand as of 2026-12-18) — every value marked UNKNOWN below
-must be read from the device during the first connect/backup run, and anything we learn goes back into SPEC.md.
+must be read from the device during the first connect/backup run, and anything we learn goes back into this section.
 
 - Target is `Npay_connect` (MT6768/MT6769, MediaTek hardware code `0x707`). eMMC with `boot1`, `boot2`, `user` regions,
   512-byte sectors, GPT on `user`, A/B (slot A used in practice), dynamic partitions (`super`, logical `system_a`).
@@ -77,19 +67,18 @@ must be read from the device during the first connect/backup run, and anything w
   (`pins.rs`) and only ever loaded into RAM, like the RAM loader of the Toss Front tool. They are MediaTek/third-party binaries.
 - Everything (backup, unlock, install) goes through BROM + DA. **fastboot is deliberately not implemented**: with DA we can read and
   write whole partitions and verify every write by reading it back, which is what the restore path needs; fastbootd's resize/flash
-  cannot create the extra logical partition the Magisk build wants. The preloader's `FASTBOOT` request path is documented in SPEC.md
-  if it is ever needed.
+  cannot create the extra logical partition the Magisk build wants.
 - **Bootloader is locked** on a stock device and must be unlocked by rewriting one 512-byte record in `seccfg` (8 MiB partition, only its
   first sector is ever written). The unlock step is the single most dangerous write in the tool, so it is fenced (see Principles).
 - AVB: the prior art only disabled verification by flashing the device's own `vbmeta_a` with the fastboot disable flags. We instead
   build and sign `vbmeta` with a local key (flags = dm-verity disabled), the same as the Toss Front tool, because we already implement AVB.
-- **Android 17 is unproven on this device.** Nothing newer than Android 15 (LineageOS 22.2) has ever booted according to SPEC.md.
+- **Android 17 is unproven on this device.** Nothing newer than Android 15 (LineageOS 22.2) has ever booted.
   We target Android 17 anyway, and the build step refuses to continue unless the GSI carries the stock vendor's SELinux mapping
   (`mapping/<ver>.cil`) and the matching VNDK apex — the exact check that proved Android 17 impossible on the Toss Front. If the stock
   vendor turns out to be too old, that check will say so before anything is written.
 - **Never backed up and never recoverable**: RPMB, secure element, payment keys and server-side registration. A flashed terminal may not
   return to a working payment state even after a perfect restore. The on-screen text must say so before the first write.
-- Card reader: NC1-KIC, firmware XR0012, on `/dev/ttyS1` (115200 8N1 raw). The LED app does not talk to the reader; reader facts stay in SPEC.md.
+- Card reader: NC1-KIC, firmware XR0012, on `/dev/ttyS1` (115200 8N1 raw). The LED app does not talk to the reader.
 - LEDs: nine Linux LED-class channels under `/sys/class/leds` — `red`, `green`, `blue` and the `_ic` / `_msr` variants
   (front indicator, IC card slot, MSR slot), each with `brightness` (0…`max_brightness`, write) and `max_brightness` (read).
   An unprivileged app cannot write them. The prior art solved this with a root daemon on an abstract socket that had to be

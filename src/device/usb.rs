@@ -1,7 +1,7 @@
 //! Low-level USB access to the MediaTek BootROM and preloader (pure Rust, nusb); no mtkclient, no driver tools.
 //!
 //! - Mode is detected from USB IDs only, never by sending a command: a device in an unknown state must not be
-//!   given bytes it cannot answer (docs/cleanroom/SPEC.md §3).
+//!   given bytes it cannot answer.
 //! - Both modes enumerate as CDC-ACM; the protocol is raw bulk traffic on the data interface. The host writes a
 //!   command and reads the answer, so every transfer here is timed and short reads are an error, never silent truncation.
 

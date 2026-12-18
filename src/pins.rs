@@ -1,7 +1,7 @@
 //! Device constants and pinned downloads.
 //!
 //! There is deliberately **no partition layout here**: the Naver Pay Connect's GPT, super size and eMMC size are unknown
-//! (docs/cleanroom/SPEC.md) and are always read from the device itself.
+//! and are always read from the device itself.
 
 use crate::download::Pinned;
 

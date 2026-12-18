@@ -2,10 +2,10 @@
 //!
 //! This implements MediaTek's public BootROM/preloader download protocol directly (no mtkclient). The command
 //! opcodes and handshake are the documented MediaTek BootROM protocol; the device-specific quirks (one-byte
-//! complement handshake on the stock preloader, hwcode 0x0707, watchdog register) come from docs/cleanroom/SPEC.md.
+//! complement handshake on the stock preloader, hwcode 0x0707, watchdog register) are listed in AGENTS.md.
 //!
 //! None of this has run against real hardware. Every step logs what it did so a first run on a device can be
-//! checked against the SPEC, and anything surprising goes back into the SPEC.
+//! checked against AGENTS.md, and anything surprising goes back into it.
 
 pub mod brom;
 pub mod da;

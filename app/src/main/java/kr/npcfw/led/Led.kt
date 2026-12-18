@@ -14,7 +14,7 @@ import java.util.concurrent.TimeUnit
  * this app). Keeping one shell open matters: starting `su` per write costs tens of milliseconds, which is visible
  * when a colour is animated.
  *
- * Nothing here has been checked on real hardware; channel names come from docs/cleanroom/SPEC.md.
+ * Nothing here has been checked on real hardware.
  */
 object Led {
     private const val TAG = "npc-led"

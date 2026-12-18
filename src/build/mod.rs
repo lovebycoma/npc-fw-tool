@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 /// vanilla/GApps images since 2026-12-10). SHA-256 as published in the release's SHA256SUMS.txt and the GitHub asset
 /// digest (both checked 2026-12-18); the file is xz-compressed and holds the raw system image.
 ///
-/// **Whether Android 17 runs on this device is unproven** (docs/cleanroom/SPEC.md: only Android 15 was ever seen
+/// **Whether Android 17 runs on this device is unproven** (only Android 15 was ever seen
 /// booting, on a different tool). The build refuses to continue unless this GSI ships the stock vendor's SELinux
 /// mapping and its VNDK apex, so an incompatible pairing fails before anything is written.
 pub const GSI: Pinned = Pinned {

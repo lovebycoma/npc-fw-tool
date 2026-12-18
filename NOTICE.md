@@ -4,11 +4,6 @@
 
 ## 기기 정보의 출처
 
-- **pigeon-brain/naver-connect-tool**, **pigeon-brain/naver-connect-diagnostics** (GPL-3.0) — 이 기기를 처음 열어 본 선행 연구입니다.
-  이 저장소는 MIT 라이선스를 유지해야 하므로 **저 프로젝트의 코드를 보거나 가져오지 않았습니다.** 대신 별도의 조사 담당이 공개된 저장소를 읽고
-  사실(기기 식별자, USB ID, 프로토콜 절차, sysfs 경로, 통신 프레임 형식 등)만 정리해 [docs/cleanroom/SPEC.md](docs/cleanroom/SPEC.md) 에 적었고,
-  구현은 그 사실 정리와 공개된 MediaTek BootROM/DA 프로토콜, Linux LED 클래스 규격을 보고 새로 작성했습니다.
-  https://github.com/pigeon-brain/naver-connect-tool
 - **MediaTek BootROM / Download Agent 프로토콜** — 공개적으로 알려진 MT67xx 다운로드 프로토콜(핸드셰이크, 레지스터 접근, DA 적재)을 직접 구현했습니다.
 - **Android liblp / avbtool / mkbootimg** (AOSP, Apache-2.0) — super 메타데이터, vbmeta, boot.img 형식. 같은 형식을 Rust 로 새로 구현했습니다.
 - **tf-fw-tool** (MIT, 같은 작성자) — 화면 구성, 다운로드·해시·경로 처리, GPT/liblp/ext4/boot.img/AVB 구현을 그대로 가져왔습니다.
