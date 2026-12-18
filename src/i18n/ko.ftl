@@ -74,7 +74,8 @@ status-not-connected = 기기: 아직 연결 안 함
 los-status-gsi-yes = LineageOS {0} GSI: 받아 둠
 los-status-gsi-no = LineageOS {0} GSI: 아직 안 받음 ('빌드' 단계에서 받습니다, 약 1.2 GB)
 los-status-build = 최근 빌드: {0}
-space-low = 여유 공간이 부족할 수 있습니다 ({0}). 백업 최대 15 GB + 빌드 약 8 GB 가 필요합니다.
+backup-space-low = 여유 공간이 {0} 뿐인데 이 백업에는 최대 {1} 가 필요합니다. 모자라면 중간에 멈추며, 공간을 비운 뒤 이어서 할 수 있습니다
+space-low = 여유 공간이 부족할 수 있습니다 ({0}). 백업에 eMMC 크기만큼(userdata 를 빼면 훨씬 적게) 필요하고, 빌드 결과물도 따로 자리를 차지합니다.
 connect-no-backup = 이 기기의 백업이 아직 없습니다. 다음 '백업' 단계에서 만듭니다.
 
 # --- Device state ---
@@ -159,7 +160,7 @@ backup-complete = 백업 완료: {0}
 backup-keep-safe = 이 폴더는 순정으로 돌아가는 유일한 수단입니다. 다른 곳에도 복사해 두고, 다른 사람과 공유하지 마세요.
 backup-found = 이 기기의 백업이 있습니다: {0}
 backup-resume-ask = 끝나지 않은 백업({0})이 있습니다. 이어서 할까요? ('아니오' 면 새로 백업합니다)
-backup-userdata-ask = userdata(개인 데이터, 약 12 GB, 오래 걸림)도 백업할까요? 빼도 순정 복구는 됩니다(공장 초기화 상태로).
+backup-userdata-ask = userdata(개인 데이터, {0}, 오래 걸림)도 백업할까요? 빼도 순정 복구는 됩니다(공장 초기화 상태로).
 backup-summary = {0} (순정 빌드 {1}, {2})
 backup-with-userdata = userdata 포함
 backup-without-userdata = userdata 제외
@@ -175,7 +176,7 @@ restore-wrong-device = 기기의 파티션 표가 이 백업과 맞지 않습니
 restore-set-ask = 무엇을 되돌릴까요?
 restore-set-default = 기본 (권장): 파티션 표, super, boot, vbmeta, dtbo, vendor_boot, init_boot, md_udc, misc, metadata (백업에 있는 것만)
 restore-set-full = 전체: 백업의 모든 파티션 (seccfg 포함 — 부트로더가 다시 잠깁니다) — 기본 복구 후에도 부팅이 안 될 때만
-restore-userdata-ask = 백업한 userdata(개인 데이터)까지 그대로 되돌릴까요? (약 12 GB, 느림. '아니오' 면 공장 초기화 상태)
+restore-userdata-ask = 백업한 userdata(개인 데이터)까지 그대로 되돌릴까요? ({0}, 느림. '아니오' 면 공장 초기화 상태)
 restore-checking = 백업 확인
 restore-plan = 백업 {0} 으로 되돌립니다: {1}
 restore-wipe-userdata = userdata 앞부분을 비웁니다 (순정이 첫 부팅 때 포맷 = 공장 초기화)

@@ -82,6 +82,7 @@ fn prepare(ctx: &Ctx, _st: &mut State) -> Result<Vec<String>> {
     p.ensure()?;
     if let Some(free) = host::free_space(&p.root) {
         ctx.info(tr!("status-free", &fmt::bytes(free)));
+        // Before connecting, the eMMC size is unknown; the backup step checks against the real partition sizes.
         if free < 40 << 30 {
             ctx.warn(tr!("space-low", &fmt::bytes(free)));
         }

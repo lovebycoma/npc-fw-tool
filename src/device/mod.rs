@@ -699,16 +699,19 @@ pub fn ensure_backup(ctx: &Ctx, s: &mut Session) -> Result<Backup> {
         Some(b) if ctx.yes_no(tr!("backup-resume-ask", &b.name), true)? => Some(b),
         _ => None,
     };
-    let need = 40u64 << 30;
+    let userdata = s.gpt.part("userdata").map_or(0, |p| p.count * 512);
+    let include = match &resume {
+        Some(b) => b.info.get("userdata").is_none_or(|v| v != "skipped") && b.sums.contains_key("userdata.img"),
+        None => ctx.yes_no(tr!("backup-userdata-ask", &fmt::bytes(userdata)), false)?,
+    };
+    // Images are written whole: every partition (userdata only if chosen) plus both eMMC boot regions.
+    let need = s.gpt.parts.iter().filter(|p| include || p.name != "userdata").map(|p| p.count * 512).sum::<u64>()
+        + (s.region_sectors(Region::Boot1) + s.region_sectors(Region::Boot2)) * 512;
     if let Some(free) = host::free_space(&paths::get().backup)
         && free < need
     {
-        ctx.warn(tr!("space-low", &fmt::bytes(free)));
+        ctx.warn(tr!("backup-space-low", &fmt::bytes(free), &fmt::bytes(need)));
     }
-    let include = match &resume {
-        Some(b) => b.info.get("userdata").is_none_or(|v| v != "skipped") && b.sums.contains_key("userdata.img"),
-        None => ctx.yes_no(tr!("backup-userdata-ask"), false)?,
-    };
     run_backup(ctx, s, include, resume)
 }
 
@@ -735,7 +738,8 @@ pub fn run_restore(ctx: &Ctx, s: &mut Session, bk: &Backup) -> Result<()> {
         .choice(tr!("restore-set-ask"), vec![tr!("restore-set-default").into(), tr!("restore-set-full").into()])?
         .ok_or(crate::ui::Cancelled)?
         == 1;
-    let restore_ud = bk.userdata_included() && ctx.yes_no(tr!("restore-userdata-ask"), false)?;
+    let restore_ud = bk.userdata_included()
+        && ctx.yes_no(tr!("restore-userdata-ask", &fmt::bytes(bk.part("userdata").map_or(0, |(_, n)| n * 512))), false)?;
     let mut set: Vec<String> = if full {
         bk.gpt.parts.iter().map(|p| p.name.clone()).filter(|n| n != "userdata" && n != "seccfg").collect()
     } else {
