@@ -46,6 +46,41 @@ mtkclient, fastboot, adb, Python 같은 다른 도구는 필요 없습니다. �
 - Linux: USB 권한이 없으면 실행하는 동안만 쓰는 udev 규칙을 추가합니다(sudo, 종료 시 삭제).
 - Windows: 처음 한 번 WinUSB 드라이버가 필요합니다. 프로그램이 Zadig 를 받아 실행하고 방법을 안내합니다.
 
+## LED 컨트롤 도구
+
+카드 리더기 주변의 표시등(앞면·IC 카드 투입구·마그네틱 리더, 각 빨강·초록·파랑)을 켜고 끄는 앱입니다. 소스는 [app/](app/)에 있습니다.
+
+Magisk 판으로 설치하면 빌드할 때 'LED 컨트롤 앱'을 고를 수 있고, 첫 부팅 때 루트 권한이 미리 허락된 상태로 설치됩니다. (vanilla 판에서는 LED sysfs 에 쓸 권한이 없어 동작하지 않습니다.)
+
+APK 만들기 (Android SDK 필요):
+
+```sh
+cd app && ./gradlew assembleRelease
+cp build/outputs/apk/release/app-release.apk ../downloads/npc-led.apk
+```
+
+`downloads/npc-led.apk` 또는 `app/build/outputs/apk/…`에 APK 가 있으면 빌드 단계의 선택 목록에 나타납니다.
+
+**Tasker 등 자동화 앱에서**
+
+| | |
+| --- | --- |
+| Action | `kr.npcfw.led.SET` (끄기는 `kr.npcfw.led.OFF`) |
+| Extras | `zone`: front / ic / msr / all · `color`: 이름(red, green, blue, yellow, cyan, magenta, white, off) 또는 `#rrggbb` · `r`,`g`,`b`: 0–255 · `brightness`: 0–255 · `duration`: 밀리초 뒤 자동으로 꺼짐 |
+| 권한 | 보내는 쪽이 `kr.npcfw.led.permission.CONTROL` 을 가져야 합니다 |
+
+**웹훅 (선택, 기본 꺼짐)**
+
+앱에서 포트와 토큰을 정하고 켜면 같은 네트워크에서 HTTP 로 바꿀 수 있습니다.
+
+```
+http://<기기 주소>:8787/led?zone=ic&color=red&duration=500&token=<토큰>
+http://<기기 주소>:8787/off?zone=all&token=<토큰>
+http://<기기 주소>:8787/status?token=<토큰>
+```
+
+토큰 없이는 켜지지 않습니다. `Authorization: Bearer <토큰>` 헤더도 됩니다.
+
 ## 안전장치
 
 | 안전장치 | 내용 |

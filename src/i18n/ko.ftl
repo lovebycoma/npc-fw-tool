@@ -72,7 +72,7 @@ status-no-backup = 백업 없음 ('백업' 단계에서 만듭니다)
 status-connected = 기기: 연결됨 (MaskROM + RAM Loader)
 status-not-connected = 기기: 아직 연결 안 함
 los-status-gsi-yes = LineageOS {0} GSI: 받아 둠
-los-status-gsi-no = LineageOS {0} GSI: 아직 안 받음 ('준비' 단계, 약 1 GB)
+los-status-gsi-no = LineageOS {0} GSI: 아직 안 받음 ('빌드' 단계에서 받습니다, 약 1.2 GB)
 los-status-build = 최근 빌드: {0}
 space-low = 여유 공간이 부족할 수 있습니다 ({0}). 백업 최대 15 GB + 빌드 약 8 GB 가 필요합니다.
 connect-no-backup = 이 기기의 백업이 아직 없습니다. 다음 '백업' 단계에서 만듭니다.
@@ -291,3 +291,7 @@ unlock-verify = seccfg 다시 읽는 중
 unlock-readback-failed = 쓴 내용을 다시 읽어 확인하지 못했습니다. 전원을 뽑지 말고 기기 상태를 확인하세요
 unlock-done = 부트로더 잠금을 해제했습니다
 flash-need-unlock = 부트로더가 잠겨 있습니다. '잠금 해제' 단계를 먼저 실행하세요
+# --- LED 컨트롤 앱 ---
+los-extra-led = LED 컨트롤 앱
+app-led-missing = LED 컨트롤 앱 APK 를 찾지 못했습니다. app/ 을 Gradle 로 빌드하거나 downloads/{0} 에 두세요
+app-led-found = LED 컨트롤 앱 APK: {0}

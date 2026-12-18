@@ -176,6 +176,7 @@ fn addons(ctx: &Ctx, dl: &std::path::Path, extras: &[Extra]) -> Result<build::Ad
             Extra::Microg => mods.push(microg::module(ctx, dl)?),
             Extra::AudioFix | Extra::BlackBacklight => mods.push(modules::bundled_one(e.id())?),
             Extra::Shizuku => app_list.push(apps::shizuku(ctx, dl)?),
+            Extra::Led => app_list.push(apps::led(ctx, dl)?),
         }
     }
     Ok(build::Addons { magisk, modules: mods, apps: app_list })

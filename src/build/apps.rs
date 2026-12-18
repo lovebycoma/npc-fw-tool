@@ -54,6 +54,33 @@ pub fn shizuku(ctx: &Ctx, dl: &Path) -> Result<App> {
     Ok(App { id: SHIZUKU_ID, package: SHIZUKU_PACKAGE, root: true, apk: a.path })
 }
 
+pub const LED_ID: &str = "npc-led";
+const LED_PACKAGE: &str = "kr.npcfw.led";
+/// Name the LED app's APK must have in downloads/ (this repository's `app/`, built with Gradle).
+pub const LED_APK: &str = "npc-led.apk";
+
+/// Where the LED control app's APK may be found: downloads/, or a Gradle build in this source tree.
+pub fn led_apk_path(dl: &Path) -> Option<PathBuf> {
+    let candidates = [
+        dl.join(LED_APK),
+        crate::paths::get().root.join("app/build/outputs/apk/release/app-release.apk"),
+        crate::paths::get().root.join("app/build/outputs/apk/debug/app-debug.apk"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// The LED control app from this repository. Root is pre-granted: it writes /sys/class/leds, which an ordinary
+/// app cannot do. Not downloaded — the APK is built from `app/` (see README), so this is offered only when present.
+pub fn led(ctx: &Ctx, dl: &Path) -> Result<App> {
+    let apk = led_apk_path(dl).ok_or_else(|| anyhow::anyhow!(crate::tr!("app-led-missing", LED_APK)))?;
+    let head = std::fs::read(&apk)?.get(..2).map(<[u8]>::to_vec).unwrap_or_default();
+    if head != b"PK" {
+        bail!("{}: not an APK", apk.display());
+    }
+    ctx.detail(crate::tr!("app-led-found", &crate::paths::get().rel(&apk)));
+    Ok(App { id: LED_ID, package: LED_PACKAGE, root: true, apk })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

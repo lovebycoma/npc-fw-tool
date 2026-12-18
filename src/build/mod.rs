@@ -229,10 +229,12 @@ pub enum Extra {
     BlackBacklight,
     /// App Shizuku Next (latest, apps.rs)
     Shizuku,
+    /// App: this repository's LED control app (apps.rs, local APK)
+    Led,
 }
 
 impl Extra {
-    pub const ALL: [Extra; 4] = [Extra::Microg, Extra::AudioFix, Extra::BlackBacklight, Extra::Shizuku];
+    pub const ALL: [Extra; 5] = [Extra::Microg, Extra::AudioFix, Extra::BlackBacklight, Extra::Shizuku, Extra::Led];
     /// Module or app id (name used in the manifest's modules= / apps=)
     pub fn id(self) -> &'static str {
         match self {
@@ -240,10 +242,11 @@ impl Extra {
             Extra::AudioFix => "npc-audio-fix",
             Extra::BlackBacklight => "npc-black-backlight",
             Extra::Shizuku => apps::SHIZUKU_ID,
+            Extra::Led => apps::LED_ID,
         }
     }
     pub fn is_app(self) -> bool {
-        matches!(self, Extra::Shizuku)
+        matches!(self, Extra::Shizuku | Extra::Led)
     }
     /// i18n key of the name on the selection screen
     pub fn label(self) -> &'static str {
@@ -252,14 +255,19 @@ impl Extra {
             Extra::AudioFix => "los-extra-audio-fix",
             Extra::BlackBacklight => "los-extra-black-backlight",
             Extra::Shizuku => "los-extra-shizuku",
+            Extra::Led => "los-extra-led",
         }
     }
-    /// Selection from the last Magisk build (on for items without a record or when there is no build)
+    /// Selection from the last Magisk build (on for items without a record or when there is no build).
+    /// The LED app is only ever on by default when its APK is actually there to include.
     pub fn last_selection() -> Vec<bool> {
         let last = all_builds().into_iter().rev().find(|b| b.variant() == Variant::Magisk);
         Extra::ALL
             .iter()
             .map(|e| {
+                if *e == Extra::Led && apps::led_apk_path(&paths::get().downloads).is_none() {
+                    return false;
+                }
                 let field = if e.is_app() { "apps" } else { "modules" };
                 last.as_ref().and_then(|b| b.m.get(field)).is_none_or(|v| v.split_whitespace().any(|x| x == e.id()))
             })
