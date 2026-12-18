@@ -63,9 +63,9 @@ cp app/build/app/outputs/flutter-apk/app-release.apk downloads/npc-led.apk
 
 | | |
 | --- | --- |
-| Action | `kr.npcfw.led.SET` (끄기는 `kr.npcfw.led.OFF`) |
-| Extras | `zone`: front / ic / msr / all · `color`: 이름(red, green, blue, yellow, cyan, magenta, white, off) 또는 `#rrggbb` · `r`,`g`,`b`: 0–255 · `brightness`: 0–255 · `duration`: 밀리초 뒤 자동으로 꺼짐 |
-| 권한 | 보내는 쪽이 `kr.npcfw.led.permission.CONTROL` 을 가져야 합니다 |
+| Action | `com.lovebycoma.npcled.SET` (끄기는 `com.lovebycoma.npcled.OFF`) |
+| Extras | `token`: 앱에 보이는 토큰(꼭 필요, 웹훅과 같은 값) · `zone`: front / ic / msr / all · `color`: 이름(red, green, blue, yellow, cyan, magenta, white, off) 또는 `#rrggbb` · `r`,`g`,`b`: 0–255 · `brightness`: 0–255 · `duration`: 밀리초 뒤 자동으로 꺼짐(최대 하루) |
+| 결과 | 결과 코드 0 = 성공, 그 밖에는 결과 데이터에 이유 |
 
 **웹훅 (선택, 기본 꺼짐)**
 

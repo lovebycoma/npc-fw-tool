@@ -1,4 +1,4 @@
-package kr.npcfw.led
+package com.lovebycoma.npcled
 
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -8,8 +8,8 @@ import android.util.Log
 /**
  * Broadcast interface for automation apps (Tasker "Send Intent", `am broadcast`).
  *
- *   action kr.npcfw.led.SET      extras: token, zone, color, r, g, b, brightness, duration
- *   action kr.npcfw.led.OFF      extras: token, zone
+ *   action com.lovebycoma.npcled.SET      extras: token, zone, color, r, g, b, brightness, duration
+ *   action com.lovebycoma.npcled.OFF      extras: token, zone
  *
  * Extras may be strings or integers (Tasker sends strings). Result code 0 = done; result data is a short message.
  *
@@ -55,7 +55,7 @@ class TaskerReceiver : BroadcastReceiver() {
 
     companion object {
         private const val TAG = "npc-led"
-        const val ACTION_SET = "kr.npcfw.led.SET"
-        const val ACTION_OFF = "kr.npcfw.led.OFF"
+        const val ACTION_SET = "com.lovebycoma.npcled.SET"
+        const val ACTION_OFF = "com.lovebycoma.npcled.OFF"
     }
 }

@@ -83,7 +83,7 @@ enum LedError { noRoot, write }
 
 /// Calls into the native side (MainActivity). Every call is queued on one background thread there.
 class Led {
-  static const _ch = MethodChannel('kr.npcfw.led/led');
+  static const _ch = MethodChannel('com.lovebycoma.npcled/led');
 
   static Future<Status> status() async =>
       Status.fromMap(await _ch.invokeMapMethod<String, Object?>('status') ?? const {});

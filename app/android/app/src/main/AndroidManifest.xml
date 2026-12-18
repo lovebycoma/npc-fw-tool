@@ -47,8 +47,8 @@
             android:name=".TaskerReceiver"
             android:exported="true">
             <intent-filter>
-                <action android:name="kr.npcfw.led.SET" />
-                <action android:name="kr.npcfw.led.OFF" />
+                <action android:name="com.lovebycoma.npcled.SET" />
+                <action android:name="com.lovebycoma.npcled.OFF" />
             </intent-filter>
         </receiver>
 

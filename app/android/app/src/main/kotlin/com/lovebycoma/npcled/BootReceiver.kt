@@ -1,4 +1,4 @@
-package kr.npcfw.led
+package com.lovebycoma.npcled
 
 import android.content.BroadcastReceiver
 import android.content.Context

@@ -40,7 +40,7 @@ data/modules/     selectable Magisk modules written by us, embedded in the binar
 app/              LED control app (Flutter): lib/ is the UI (standard Material 3 from material_ui; Expressive only where
                   Flutter ships it officially, so far IconButton), lib/l10n/app_ko.arb its text. android/.../kotlin/ holds LED
                   access (root shell), Tasker broadcasts, the boot receiver and the webhook service, which must work without the
-                  Flutter engine; the UI reaches them over the `kr.npcfw.led/led` method channel (MainActivity).
+                  Flutter engine; the UI reaches them over the `com.lovebycoma.npcled/led` method channel (MainActivity).
                   Built separately; the installer includes downloads/npc-led.apk or app/build/app/outputs/flutter-apk/... when present
 tests/            i18n_keys.rs(ko.ftl format, missing keys, unused keys); unit tests live next to the code they cover
 src/terminal.rs   when opened without a terminal (double-click in a file manager), relaunch in the default terminal; on error exit keep the window until Enter

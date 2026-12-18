@@ -449,8 +449,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         Text(l.taskerTitle, style: t.labelLarge),
         const SizedBox(height: 8),
         CodeBlock(
-          'Action  kr.npcfw.led.SET\nExtras  token:$token\n        zone:ic  color:red\n        duration:500',
-          copy: 'kr.npcfw.led.SET',
+          'Action  com.lovebycoma.npcled.SET\nExtras  token:$token\n        zone:ic  color:red\n        duration:500',
+          copy: 'com.lovebycoma.npcled.SET',
         ),
         const SizedBox(height: 8),
         Text(l.taskerHelp, style: t.bodySmall),

@@ -1,4 +1,4 @@
-package kr.npcfw.led
+package com.lovebycoma.npcled
 
 import android.os.Handler
 import android.os.Looper
@@ -140,7 +140,7 @@ class MainActivity : FlutterActivity() {
     }
 
     companion object {
-        private const val CHANNEL = "kr.npcfw.led/led"
+        private const val CHANNEL = "com.lovebycoma.npcled/led"
         private val METHODS = setOf("status", "set", "test", "webhook", "save", "restore")
         const val KEY_LAST_R = "last_r"
         const val KEY_LAST_G = "last_g"

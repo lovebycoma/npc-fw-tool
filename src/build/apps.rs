@@ -55,7 +55,7 @@ pub fn shizuku(ctx: &Ctx, dl: &Path) -> Result<App> {
 }
 
 pub const LED_ID: &str = "npc-led";
-const LED_PACKAGE: &str = "kr.npcfw.led";
+const LED_PACKAGE: &str = "com.lovebycoma.npcled";
 /// Name the LED app's APK must have in downloads/ (this repository's `app/`, built with Flutter).
 pub const LED_APK: &str = "npc-led.apk";
 

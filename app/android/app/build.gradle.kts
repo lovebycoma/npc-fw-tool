@@ -7,7 +7,7 @@ plugins {
 }
 
 android {
-    namespace = "kr.npcfw.led"
+    namespace = "com.lovebycoma.npcled"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -18,7 +18,7 @@ android {
 
     defaultConfig {
         // The installer pre-grants root to this package name (src/build/apps.rs LED_PACKAGE).
-        applicationId = "kr.npcfw.led"
+        applicationId = "com.lovebycoma.npcled"
         minSdk = 28
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
